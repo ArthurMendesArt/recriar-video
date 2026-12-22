@@ -503,7 +503,11 @@ def filtros_do_plano(p, fps, W, H, pre, movimento, sem_efeitos, aplicados, pulad
             cr, cg, cb = ((1 - fz) + fz * v / 255 * 1.35 for v in cor_rgb(e.get("cor"), (255, 0, 0)))
             m = ":".join(f"{k}{c2}={w * c1:.4f}" for k, c1 in (("r", cr), ("g", cg), ("b", cb))
                          for c2, w in (("r", 0.299), ("g", 0.587), ("b", 0.114)))
-            f.append(f"colorchannelmixer={m}:enable='between({T},{tl - 0.4 / fps:.4f},{tl + d - 0.6 / fps:.4f})'")
+            # no quadro em negativo o filtro de cor não entra (na referência o negativo sai do quadro sem o filtro)
+            fora_neg = "".join(f"*not(between({T},{float(x.get('t_no_plano', 0) or 0) - 0.4 / fps:.4f},"
+                               f"{float(x.get('t_no_plano', 0) or 0) + float(x.get('dur') or 1 / fps) - 0.6 / fps:.4f}))"
+                               for x in efs if x["tipo"] == "negativo")
+            f.append(f"colorchannelmixer={m}:enable='between({T},{tl - 0.4 / fps:.4f},{tl + d - 0.6 / fps:.4f}){fora_neg}'")
         elif tp == "rampa_saturacao" and e.get("pontos") and len(e["pontos"]) >= 2:
             # a mesma curva de saturação da referência, ponto a ponto (interpolação linear entre os pontos)
             pts = [(float(x) + 0.0, max(0.0, min(2.0, float(y)))) for x, y in e["pontos"]]
@@ -716,16 +720,28 @@ def grafo_transicao(tr, na, nb, W, H, fps, fps_r, xf):
     # esconde um corte: parte A com o efeito subindo, parte B com o efeito descendo, emendadas
     DA, DB = na / fps, nb / fps
     if tipo == "whip":
-        # chicote: a câmera "vira" rápido. A imagem inteira corre para o lado (dá a volta na borda, escondida pelo
-        # borrão de movimento), o corte acontece no meio do borrão e o novo plano chega correndo do mesmo jeito
+        # chicote: a câmera "vira" rápido. Nos poucos quadros do borrão, a imagem (levemente ampliada, para sobrar
+        # borda) corre para o lado com borrão de movimento forte: o plano que sai acelerando, o que entra freando.
+        # Sem dar a volta na borda (não aparece cópia dobrada) e com a duração do borrão da referência.
         dr = tr.get("direcao") or "right"
         horiz = dr in ("left", "right")
-        sp = 0.09 if dr in ("left", "up") else -0.09      # "right": a imagem anda para a direita
-        r = max(16, round((W if horiz else H) / 24))     # borrão moderado: forte demais apaga o movimento e vira "desfoque"
+        sinal = -1 if dr in ("right", "down") else 1     # "right": a imagem anda para a direita
+        k = 1.3
+        bw, bh = int(math.ceil(W * k / 2) * 2), int(math.ceil(H * k / 2) * 2)
+        mx, my = (bw - W) // 2, (bh - H) // 2
+        r = max(24, round((W if horiz else H) / 7))
         ang = 0 if horiz else 90
-        rol = (lambda pos: f"scroll=h={sp}:hpos={pos % 1:.4f}") if horiz else (lambda pos: f"scroll=v={sp}:vpos={pos % 1:.4f}")
-        fa = f"{rol(0)},dblur=angle={ang}:radius={r}:enable='gte(t,{DA * 0.25:.4f})'"
-        fb = f"{rol(-sp * nb)},dblur=angle={ang}:radius={r}:enable='lte(t,{DB * 0.75:.4f})'"
+        big = f"scale={bw}:{bh}"
+        if horiz:
+            xa = f"{mx}+{sinal}*{mx}*min(1,(n+1)/{max(1, na)})"
+            xb = f"{mx}-{sinal}*{mx}*max(0,1-(n+1)/{max(1, nb)})"
+            fa = f"{big},crop={W}:{H}:x='{xa}':y={my},dblur=angle={ang}:radius={r}"
+            fb = f"{big},crop={W}:{H}:x='{xb}':y={my},dblur=angle={ang}:radius={r}"
+        else:
+            ya = f"{my}+{sinal}*{my}*min(1,(n+1)/{max(1, na)})"
+            yb = f"{my}-{sinal}*{my}*max(0,1-(n+1)/{max(1, nb)})"
+            fa = f"{big},crop={W}:{H}:x={mx}:y='{ya}',dblur=angle={ang}:radius={r}"
+            fb = f"{big},crop={W}:{H}:x={mx}:y='{yb}',dblur=angle={ang}:radius={r}"
     elif tipo == "flash":
         # flash: estouro branco em volta do corte com a largura medida na referência ("largura_q", em quadros);
         # metade no fim do plano que sai, metade no começo do que entra, e 1 quadro de meia luz em cada borda
@@ -789,12 +805,11 @@ def janelas(R, fps, sem_transicoes, relatorio, xf=None):
         z = int(round(float(tr.get("fim", p["inicio"])) * fps)) + rel
         estimada = False
         # janela mínima para o efeito aparecer (o detector mede o chicote só pelos quadros mais borrados)
-        minimo = {"whip": 4, "zoom": 6, "spin": 6, "glitch": 4}.get(tr["tipo"], 3)
+        minimo = {"whip": 2, "zoom": 6, "spin": 6, "glitch": 4}.get(tr["tipo"], 3)
         if tr["tipo"] == "whip":
-            n_w = max(12, (z - a) + 3)
-            if z - a != n_w:
-                c_ = q0 if z - a < 2 else (a + z) // 2
-                a, z = c_ - n_w // 2, c_ + (n_w - n_w // 2)
+            # chicote: a janela é a largura do borrão ("largura_q", quadros), metade de cada lado do corte
+            n_w = max(2, int(tr.get("largura_q") or max(2, z - a)))
+            a, z = q0 - (n_w + 1) // 2, q0 + n_w // 2
         if z - a < minimo:
             if tr["tipo"] == "flash":
                 continue   # flash de 1 ou 2 quadros: vira clarão no começo do plano

@@ -354,6 +354,9 @@ def cmd_gerar(a):
                 while b_ + 1 < len(lum) and lum[b_ + 1] > meio:
                     b_ += 1
                 p["transicao"]["largura_q"] = b_ - a_ + 1
+            if p["transicao"]["tipo"] == "whip":
+                # largura do borrão: o trecho que o detector mediu (no mínimo 2 quadros); confira olhando a tira
+                p["transicao"]["largura_q"] = max(2, int(round(p["transicao"]["duracao"] * fps)))
         for p, E in zip(planos, evs):
             for e in E:
                 item = {k: v for k, v in e.items() if k in CAMPOS_EFEITO}

@@ -153,6 +153,9 @@ def mede(video, saida, cortes_s=None):
              "contraste": round(float(y.std()), 2),
              "nitidez": round(float(cv2.Laplacian(y, cv2.CV_64F).var()), 1),
              "grao": round(float(np.abs(hp).mean()), 3),
+             # borrão direcional: na horizontal some o detalhe vertical (gx) e fica o horizontal (gy)
+             "gx": round(float(np.abs(cv2.Sobel(yf, cv2.CV_32F, 1, 0)).mean()), 2),
+             "gy": round(float(np.abs(cv2.Sobel(yf, cv2.CV_32F, 0, 1)).mean()), 2),
              "rgb_split": round(rgb_split(f), 2), "barras": br,
              "vinheta": round(float(cantos / max(c, 1)), 3), "corte": 0.0, "mov": None, "fluxo": 0.0,
              "dif": 0.0, "ruido": None, "inv": False, "tinta": None}
@@ -942,18 +945,41 @@ def movimento_lateral(C, q0, fps):
     return ("right" if lado > 0 else "left") if lado else "borrão", n_max
 
 
-def confere_transicoes(rj, ref, nossa, L, NQ=None, RQ=None, RC=None, NC=None):
+def confere_transicoes(rj, ref, nossa, L, NQ=None, RQ=None, RC=None, NC=None, Rm=None, Nm=None):
     """cada transição da receita (que não é corte seco) procurada na recriação com o mesmo detector."""
     alvo = [p_ for p_ in rj["planos"][1:] if (p_.get("transicao") or {}).get("tipo", p_.get("transicao_entrada")) not in ("start", "cut", "jump")]
+    TR = transicoes_detectadas(ref)
+    fps = float(rj["ref"]["fps"])
+    falhas, cobertos = 0, set()
+    # direto: chicote na referência (o detector viu E tem borrão no corte) onde a receita pôs corte seco
+    if TR is not None and Rm is not None and Nm is not None:
+        for p_ in rj["planos"][1:]:
+            tr_ = p_.get("transicao") or {}
+            if tr_.get("tipo", p_.get("transicao_entrada")) not in ("cut", "jump"):
+                continue
+            t = float(p_["inicio"])
+            r_ = min((d for d in TR if abs(d["t"] - t) <= 3.5 / fps), key=lambda d: abs(d["t"] - t), default=None)
+            if not r_ or r_["tipo"] != "whip" or borrao_no_corte(Rm, t)[0] < 1:
+                continue
+            ign = next((x for x in p_.get("nao_e_edicao") or [] if x.get("tipo") == "whip"), None)
+            w_n, e_n = borrao_no_corte(Nm, t)
+            eixo_r = "vertical" if r_.get("direcao") in ("up", "down") else "horizontal"
+            w_n = w_n if e_n == eixo_r else 0
+            if ign:
+                L.append(f"   IGNORADO (direto) chicote na referência em {t:.2f} s (revisão: {ign.get('motivo') or 'do take'})")
+            elif w_n >= 1:
+                L.append(f"   PASSOU   (direto) chicote na referência em {t:.2f} s e borrão na recriação")
+            else:
+                L.append(f"   FALTOU   (direto) chicote na referência em {t:.2f} s e CORTE SECO na recriação  <- a receita não tem isso: ponha transição whip no plano {p_['n']}")
+                falhas += 1
+            RESULTADOS.append({"plano": p_["n"], "item": "direto", "tipo": "whip", "t": t, "resultado": L[-1].split()[0]})
     if not alvo:
-        return 0, set()
+        return falhas, set()
     TN = transicoes_detectadas(nossa)
     if TN is None:
         L.append("Transições: o detector do rea-video não está disponível; confira na folha efeitos-lado-a-lado.jpg\n")
-        return 0, set()
-    TR = transicoes_detectadas(ref) or []
-    fps = float(rj["ref"]["fps"])
-    falhas, cobertos = 0, set()
+        return falhas, set()
+    TR = TR or []
     L.append(f"Transições da receita: {len(alvo)} (medidas com o detector de planos nos dois vídeos)")
     for p_ in alvo:
         tr = p_.get("transicao") or {"tipo": p_["transicao_entrada"], "inicio": p_["inicio"], "fim": p_["inicio"]}
@@ -983,26 +1009,31 @@ def confere_transicoes(rj, ref, nossa, L, NQ=None, RQ=None, RC=None, NC=None):
             else:
                 L.append(f"   FALTOU   {rot[3:]} (sem estouro de luz no corte)")
                 falhas += 1
-        elif tr["tipo"] == "whip" and RC is not None and NC is not None:
-            # chicote: o classificador do detector depende do conteúdo do clipe (pouca textura vira "desfoque" ou
-            # "corte"). Conta como chicote se o detector disser chicote OU se a imagem correr para o lado pedido; a
-            # duração é a do trecho de movimento medido do mesmo jeito nos dois vídeos (tolerância 3 quadros)
-            q0 = int(round(t * fps))
-            mr = movimento_lateral(RC, q0, fps)
-            mn = movimento_lateral(NC, q0, fps)
-            dir_ = tr.get("direcao")
-            tipo_ok = (n_ef and n_ef["tipo"] == "whip" and (not dir_ or not n_ef.get("direcao") or n_ef["direcao"] == dir_)) \
-                or (mn[0] in (dir_, "borrão") if dir_ else bool(mn[0]))
-            dur_ok = not mr[0] or not mn[0] or abs(mn[1] - mr[1]) <= 3
-            info = f"movimento: recriação {mn[0] or 'nenhum'} {mn[1]} q, referência {mr[0] or 'não medido'} {mr[1]} q"
-            if tipo_ok and dur_ok:
-                L.append(f"   PASSOU   {rot[3:]} ({info})")
-            elif tipo_ok:
-                L.append(f"   ABAIXO   {rot[3:]} ({info}; tolerância 3 quadros)")
+        elif tr["tipo"] == "whip" and Rm is not None and Nm is not None:
+            # chicote medido pelo que aparece na tela: o borrão no corte (quantos quadros, em que eixo). O nome que o
+            # detector dá muda com a textura do clipe, então não decide sozinho
+            w_n, eixo_n = borrao_no_corte(Nm, t)
+            w_r, _ = borrao_no_corte(Rm, t)
+            alvo_w = int(tr.get("largura_q") or max(2, round((float(tr.get("fim", t)) - float(tr.get("inicio", t))) * fps)))
+            eixo_alvo = "vertical" if tr.get("direcao") in ("up", "down") else "horizontal"
+            na_ref = bool(r_ef and r_ef["tipo"] == "whip") or w_r >= 1
+            info = f"borrão de {w_n} quadro(s) no eixo {eixo_n or '-'}; a receita pede {alvo_w}; na referência a mesma régua mede {w_r}"
+            rot = f"   plano {p_['n']} ({t:.2f} s) receita: {_desc_tr(tr)} | recriação:"
+            if not na_ref and not tr.get("conferido"):
+                L.append(f"   ABAIXO   {rot[3:]} ({info}) <- a referência não mostra chicote nem borrão aqui: receita errada?")
+                falhas += 1
+            elif w_n == 0:
+                L.append(f"   FALTOU   {rot[3:]} (sem borrão no corte da recriação)")
+                falhas += 1
+            elif eixo_n != eixo_alvo:
+                # borrão sem direção é desfoque do clipe, não chicote: o chicote borra no eixo do movimento
+                L.append(f"   FALTOU   {rot[3:]} ({info}: o borrão não tem a direção do chicote)")
+                falhas += 1
+            elif abs(w_n - alvo_w) > 2:
+                L.append(f"   ABAIXO   {rot[3:]} ({info}; tolerância 2 quadros)")
                 falhas += 1
             else:
-                L.append(f"   FALTOU   {rot[3:]} ({info})")
-                falhas += 1
+                L.append(f"   PASSOU   {rot[3:]} ({info})")
         elif n_ef and (n_ef["tipo"] == tr["tipo"] or (r_ef and n_ef["tipo"] == r_ef["tipo"])):
             d_n = float(n_ef["fim"]) - float(n_ef["inicio"])
             ok_dir = not (tr.get("direcao") and n_ef.get("direcao") and tr["direcao"] != n_ef["direcao"])
@@ -1072,6 +1103,51 @@ def _plano_de(M, k):
         if p_["de"] <= k < p_["ate"]:
             return p_["de"], p_["ate"]
     return 0, M["quadros"]
+
+
+def borrao_no_corte(M, t):
+    """largura do borrão de transição (chicote): a partir do corte, para cada lado, quantos quadros seguidos ficam com
+    menos da metade da nitidez típica DO PRÓPRIO PLANO (mediana do plano longe do corte). Assim o borrão de câmera que
+    o plano inteiro já tem não conta; só o que a transição acrescenta. Devolve (quadros, eixo do borrão)."""
+    Q, fps = M["por_quadro"], M["fps"]
+    q0 = int(round(t * fps))
+    planos = M["planos"]
+    ant = next((p for p in planos if p["de"] < q0 <= p["ate"] and abs(p["ate"] - q0) <= 1), None)
+    dep = next((p for p in planos if abs(p["de"] - q0) <= 1), None)
+
+    def an(k):   # quanto o detalhe some num eixo e fica no outro (borrão de movimento)
+        gx, gy = max(0.1, Q[k].get("gx", 1)), max(0.1, Q[k].get("gy", 1))
+        return max(gy / gx, gx / gy)
+
+    def tipico(p, perto_fim):
+        ks = list(range(p["de"], p["ate"]))
+        longe = [k for k in ks if (p["ate"] - k > 6 if perto_fim else k - p["de"] >= 6)]
+        use = longe if len(longe) >= 3 else ks
+        return (float(np.median([Q[k]["nitidez"] for k in use])) if use else 0.0,
+                float(np.median([an(k) for k in use])) if use else 1.0)
+
+    def borrado(k, typ):
+        # menos da metade da nitidez do plano, ou detalhe sumindo num eixo bem mais que no resto do plano
+        return Q[k]["nitidez"] < 0.5 * typ[0] or an(k) > max(1.6, 1.45 * typ[1])
+
+    largura, ks_b = 0, []
+    if ant:
+        typ = tipico(ant, True)
+        k = min(q0, ant["ate"]) - 1
+        while k >= ant["de"] and borrado(k, typ) and q0 - k <= 15:
+            ks_b.append(k); k -= 1
+    if dep:
+        typ = tipico(dep, False)
+        k = max(q0, dep["de"])
+        while k < dep["ate"] and borrado(k, typ) and k - q0 < 15:
+            ks_b.append(k); k += 1
+    largura = len(ks_b)
+    if not largura:
+        return 0, None
+    gx = float(np.mean([Q[k].get("gx", 0) for k in ks_b]))
+    gy = float(np.mean([Q[k].get("gy", 0) for k in ks_b]))
+    eixo = "horizontal" if gy > 1.3 * gx else ("vertical" if gx > 1.3 * gy else "sem direção")
+    return largura, eixo
 
 
 def largura_flash(Q, t, fps):
@@ -1340,7 +1416,7 @@ def compara(ref, nossa, saida, receita=None, movimento_conta=False):
             if tr.get("tipo") not in (None, "start", "cut", "jump"):
                 efeitos_t += [float(tr.get("inicio", p_["inicio"])) + k_ / R["fps"]
                               for k_ in range(int((float(tr.get("fim", p_["inicio"])) - float(tr.get("inicio", p_["inicio"]))) * R["fps"]) + 1)]
-        f_tr, cobertos = confere_transicoes(rj, ref, nossa, L, N["por_quadro"], R["por_quadro"], R.get("_cinzas"), N.get("_cinzas"))
+        f_tr, cobertos = confere_transicoes(rj, ref, nossa, L, N["por_quadro"], R["por_quadro"], R.get("_cinzas"), N.get("_cinzas"), R, N)
         falhas += f_tr
         falhas += confere_cortes(rc, R, N, 1.0, L, efeitos_t, cobertos)
     else:

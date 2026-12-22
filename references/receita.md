@@ -55,7 +55,7 @@ o `receita.md` e o `textos.srt`.
 | `inicio`, `fim` | trecho (em segundos, no vídeo todo) em que a imagem passa de um plano para o outro; o corte fica dentro dele |
 | `direcao` | `left`, `right`, `up`, `down` (cortina, deslizar, chicote); `center_out` ou `edges_in` (cortina em círculo) |
 | `via` | `black` ou `white` (fade pelo preto ou pelo branco) |
-| `largura_q` | flash: quantos quadros o clarão dura de verdade (medido na análise) |
+| `largura_q` | flash: quantos quadros o clarão dura (medido na análise); chicote: quantos quadros o borrão dura (a análise põe o trecho do detector; confira na tira e corrija, costuma ser 2 a 4) |
 | `modo` | deslizar: `push` (empurra os dois), `cover` (o novo cobre), `reveal` (o velho sai e revela) |
 
 O que a montagem faz com cada transição (a duração vem de `inicio` e `fim`; se a receita não diz, usa um padrão e avisa):
@@ -67,7 +67,7 @@ O que a montagem faz com cada transição (a duração vem de `inicio` e `fim`; 
 | `flash` | trecho de 3+ quadros: passa pelo branco; mais curto: clarão no começo do plano |
 | `wipe` | cortina reta na `direcao`, ou círculo abrindo/fechando |
 | `slide` | empurrar, cobrir ou revelar na `direcao` (cobrir/revelar pedem ffmpeg 7; no antigo vira empurrar) |
-| `whip` | os dois planos borrados na direção do movimento, deslizando |
+| `whip` | nos `largura_q` quadros em volta do corte a imagem corre para o lado da `direcao` com borrão de movimento forte (sem cópia dobrada); a comparação mede o borrão no eixo certo e a duração em até 2 quadros |
 | `zoom` | o plano que sai amplia e borra, o que entra chega ampliado e assenta |
 | `spin` | gira um quarto de volta saindo e entrando, com borrão |
 | `blur` | desfoca saindo e foca entrando |

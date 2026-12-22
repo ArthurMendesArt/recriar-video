@@ -62,6 +62,7 @@ bash "${CLAUDE_SKILL_DIR}/scripts/rea.sh" tiles "<video>" --start 8.0 --end 8.6 
 2. **Transições** (seção "Transições"; campo `transicao` de cada plano). Olhe a tira do trecho `inicio` a `fim`
    (mais uns 3 quadros de cada lado) e confirme o tipo e a direção. Corrija `tipo`, `direcao`, `via`, `modo`,
    `inicio` e `fim` (em segundos, no vídeo todo). Uma transição que na verdade é corte seco vira `"tipo": "cut"`.
+   No chicote, conte na tira quantos quadros ficam borrados de verdade e ponha em `largura_q` (costuma ser 2 a 4).
    Uma que a análise perdeu (por exemplo um chicote que ela leu como corte), escreva à mão.
 3. **Efeitos de cada plano** (lista `efeitos`). Para cada um com instante (`t`), olhe a tira em volta. Apague o que
    é do conteúdo e não de edição (barra preta que é cena escura, flash que é luz acendendo, grão de vídeo noturno).
