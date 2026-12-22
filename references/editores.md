@@ -81,3 +81,33 @@ Dica: se a pessoa gostou do `rascunho.mp4`, ela pode importar o rascunho inteiro
    - Barras: Timeline > Output Blanking, ou um retângulo preto.
 7. Transições: dissolve = "Cross Dissolve"; wipe = "Edge Wipe"; slide = "Push"/"Slide".
 8. Página Deliver: H.264, resolução da referência.
+
+## Tabela rápida: transições e efeitos nos três editores
+
+Use os números da receita (instante, duração, direção). Nomes de menu mudam entre versões; se não achar, peça um
+print da tela.
+
+| Na receita | CapCut | Premiere | DaVinci Resolve |
+|---|---|---|---|
+| fusão (`dissolve`) | transição "Mistura" / "Dissolver" | "Dissolução cruzada" | "Cross Dissolve" |
+| fade pelo preto / branco | "Escurecer" / "Clarear" (ou "Flash" branco) | "Esmaecer para preto" / "para branco" | "Dip to Color" preto / branco |
+| cortina (`wipe`) na direção | "Limpar" / "Cortina" e escolha o lado | "Limpar" (Wipe) com a direção | "Edge Wipe" com o ângulo; círculo: "Iris" |
+| deslizar (`slide`) empurrar / cobrir / revelar | "Empurrar" / "Deslizar" para o lado | "Empurrar" (Push) / "Deslizar" (Slide) | "Push" / "Slide" |
+| chicote (`whip`) | "Chicote" / "Desfoque de movimento" para o lado | dois clipes com "Desfoque direcional" animado + deslizar | "Push" com "Directional Blur" animado nos dois lados |
+| zoom de transição | "Zoom" / "Ampliar" | quadro-chave de Escala crescendo no fim do clipe A e diminuindo no começo do B, com desfoque | "Zoom" (transição) ou Escala com quadro-chave |
+| giro (`spin`) | "Girar" | quadro-chave de Rotação + Escala nos dois lados do corte | "Spin" ou Rotação com quadro-chave |
+| desfoque de transição | "Desfoque" | "Desfoque gaussiano" animado nos dois lados | "Blur Dissolve" |
+| glitch | efeito ou transição "Glitch" | efeito de aberração cromática + deslocamento por 4 a 6 quadros | Fusion "Glitch" ou "RGB Split" na versão paga; grátis: três camadas com canais deslocados |
+| tremida de transição / `tremida_edicao` | efeito "Tremer" / "Shake" no trecho | quadro-chave de Posição alternando a cada quadro | "Camera Shake" (Fusion, grátis) |
+| cor animada (`rampa_saturacao`, P&B para cor) | "Ajustar" > Saturação com quadro-chave | Lumetri > Saturação com quadro-chave | página Color, Saturação com quadro-chave |
+| `zoom_edicao` | "Animação" > "Ampliar" ou quadro-chave de Escala | quadro-chave de Escala (Facilitar entrada/saída se `curva` for `suave`) | Inspector > Zoom com quadro-chave |
+| `punch_in` / `escala` | clipe dividido no corte, segundo pedaço com Escala maior | mesmo clipe na sequência, segundo pedaço com Escala maior | Inspector > Zoom no segundo pedaço |
+| `congelado` | "Congelar quadro" | Clique direito > "Adicionar quadro congelado" | "Freeze Frame" (Retime) |
+| `velocidade` | "Velocidade" > "Curva" (ou "Normal" com o fator) | "Velocidade/Duração" ou "Remapeamento de tempo" | "Retime Controls" / "Retime Curve" |
+| `barras_animadas` | "Barras de cinema" com animação | retângulos pretos com quadro-chave de Posição | Output Blanking com quadro-chave |
+| `grao` | efeito "Grão" / "Filme" | "Ruído" | "Film Grain" (versão paga) ou ruído grátis |
+| `espelhado` | "Espelhar" | "Inverter horizontal" | Inspector > Flip horizontal |
+| `tela_dividida` | "Sobrepor" dois clipes e recortar metade de cada | "Corte" (Crop) em cada clipe | Inspector > Crop em cada clipe |
+| texto palavra por palavra / letra por letra | Animação de entrada "Máquina de escrever" | texto com animação de revelação (Essential Graphics) | Text+ com "Write On" |
+| palavra destacada (`destaques`) | selecione só a palavra e troque a cor | selecione a palavra no texto e troque a cor | Text+ com cor por caractere (Character Level Styling) |
+| caixa atrás (`fundo`) | "Fundo" do texto | "Plano de fundo" do texto | Text+ > Shading > Background |

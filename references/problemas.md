@@ -33,6 +33,10 @@
 | Cor do clipe lavada (vídeo HDR de iPhone) | Converter o clipe para SDR antes, ou gravar com HDR desligado. |
 | Corte da receita não aparece na comparação | Dois planos vizinhos com clipes muito parecidos. Trocar um deles no `mapa.json`. |
 | `SOBRA corte` na comparação | O clipe tem um corte dentro. Escolher outro trecho (`"inicio"` no `mapa.json`) ou outro clipe. |
+| Transições saíram como corte seco | ffmpeg antigo, sem o filtro `xfade` (o instalador avisa). Atualizar o ffmpeg (`brew upgrade ffmpeg`; no Linux, versão 4.3 ou mais nova). |
+| Comparação diz FALTOU numa transição, mas na folha ela aparece | O detector lê pela mudança de imagem: com dois clipes vizinhos muito parecidos (mesma sala, mesma pessoa) ou transição bem curta, ele vê corte seco. Vale o que a folha `efeitos-lado-a-lado` mostra; para a medida bater, troque um dos clipes (`mapa.json`). |
+| Quadro congelado não aparece na comparação | O plano caiu numa foto (foto não tem movimento para congelar) ou dentro de uma transição (o borrão esconde). Olhar a folha. |
+| Efeito saiu onde não devia (cena ficou P&B, tingida, com barras) | A análise confundiu o conteúdo da referência com efeito. Apagar o item do `efeitos` do plano e montar de novo. |
 | Sem som no rascunho | Passe `--musica <arquivo>` ou `--musica ref` (a música da referência, só como guia). |
 
 ## Arquivos temporários

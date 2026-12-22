@@ -31,9 +31,18 @@ TRANSICAO = {"start": "início", "cut": "corte seco", "jump": "jump cut (mesmo e
 TIPO_TEXTO = {"subtitle": "legenda", "huazi": "texto de destaque", "title": "título", "label": "rótulo", "counter": "contador"}
 ENTRADA = {"cut": "aparece direto", "pop": "pop (cresce)", "fade": "fade", "slide": "desliza", "reveal": "palavra por palavra"}
 SAIDA = {"cut_out": "some direto", "pop_out": "encolhe", "fade_out": "fade", "slide_out": "desliza para fora"}
-MOVIMENTO = {"zoom_in", "zoom_out", "pan", "rotacao", "tremida", "rampa_velocidade", "mov_nao_medido", "congelado"}
-AUTOMATICOS = {"pb", "pb_para_cor", "cor_para_pb", "flash", "fade_in", "fade_out", "tela_preta", "rgb_split", "vinheta",
-               "barras", "desfoque"}
+MOVIMENTO = {"zoom_in", "zoom_out", "pan", "rotacao", "tremida", "rampa_velocidade", "mov_nao_medido", "imagem_parada"}
+# efeitos de edição que a montagem automática faz (o resto vira instrução para o editor)
+AUTOMATICOS = {"pb", "pb_para_cor", "cor_para_pb", "rampa_saturacao", "flash", "fade_in", "fade_out", "tela_preta",
+               "rgb_split", "glitch", "vinheta", "barras", "barras_animadas", "desfoque", "zoom_edicao", "punch_in",
+               "tremida_edicao", "congelado", "grao", "espelhado", "velocidade", "tela_dividida", "escala", "negativo",
+               "tingido"}
+# transições que a montagem automática faz; as outras saem como corte seco e viram instrução
+TRANSICOES_AUTO = {"start", "cut", "jump", "flash", "fade", "dissolve", "wipe", "slide", "whip", "zoom", "spin", "blur",
+                   "glitch", "shake"}
+DIRECAO = {"left": "para a esquerda", "right": "para a direita", "up": "para cima", "down": "para baixo",
+           "center_out": "do centro para fora", "edges_in": "das bordas para o centro"}
+CAMPOS_EFEITO = ("tipo", "q", "t", "dur", "valor", "de", "para", "curva", "centro", "cor", "orientacao", "posicao", "txt")
 
 
 def ffprobe_fps(video):
@@ -66,6 +75,20 @@ def hhmmss(t):
     return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
 
 
+def transicao_de(s, i):
+    """transição de entrada do plano, com o trecho em que a imagem passa de um plano para o outro."""
+    tipo = s.get("transition_in") or ("start" if i == 1 else "cut")
+    tr = s.get("transition") or {}
+    ini = float(tr.get("start", s["start"]))
+    fim = float(tr.get("end", s["start"]))
+    out = {"tipo": tipo, "inicio": round(ini, 3), "fim": round(fim, 3), "duracao": round(max(0.0, fim - ini), 3),
+           "auto": tipo in TRANSICOES_AUTO}
+    for k_en, k_pt in (("direction", "direcao"), ("via", "via"), ("mode", "modo")):
+        if tr.get(k_en):
+            out[k_pt] = tr[k_en]
+    return out
+
+
 def textos_da_decomposicao(b, planos):
     pk = b.get("packaging") or {}
     cues = [c for c in pk.get("text_cues") or [] if c.get("kind") != "scene" and not c.get("part_of_picture")]
@@ -90,7 +113,10 @@ def textos_da_decomposicao(b, planos):
             "altura_linha": round(float(c.get("line_h") or h / max(1, len(linhas))), 4),
             "cor": st.get("fill") or "#ffffff", "cor_nome": st.get("fill_name"),
             "contorno": st.get("stroke"), "contorno_proporcao": st.get("stroke_ratio"),
-            "fundo": st.get("box") or st.get("bg") or st.get("box_fill"),
+            "fundo": (st.get("box_color") if st.get("box") else None) or st.get("bg") or st.get("box_fill"),
+            "cor_destaque": st.get("highlight") if st.get("multicolor") else None,
+            "destaques": [],
+            "sombra": None,
             "peso": st.get("weight"),
             "inclinacao": c.get("angle") or 0,
             "entrada": (c.get("anim_in") or {}).get("kind") or "cut",
@@ -125,7 +151,20 @@ def marca_uso(textos):
         c = t["caixa"]
         return c["x"] < 0.005 or c["y"] < 0.005 or c["x"] + c["largura"] > 0.995 or c["y"] + c["altura"] > 0.995
 
-    bons = [t for t in textos if t["confianca"] >= 0.9 and t["duracao"] >= 0.25 and not borda(t)]
+    # legenda palavra por palavra troca a cada 0,1 a 0,2 s: palavra curta no mesmo lugar que a vizinha conta como legenda
+    textos.sort(key=lambda t: t["inicio"])
+    for k, t in enumerate(textos):
+        viz = [o for o in textos[max(0, k - 2):k + 3] if o is not t and abs(o["inicio"] - t["fim"]) <= 0.35
+               and abs(o["centro"]["x"] - t["centro"]["x"]) < 0.06 and abs(o["centro"]["y"] - t["centro"]["y"]) < 0.06]
+        t["_seq"] = bool(viz) and t["confianca"] >= 0.85 and t["duracao"] >= 0.09
+    for k, t in enumerate(textos):
+        # o leitor olha 5 vezes por segundo: estica a palavra até a próxima da sequência (buraco de até 0,25 s)
+        if t["_seq"] and k + 1 < len(textos):
+            prox = textos[k + 1]
+            if prox["_seq"] and 0 < prox["inicio"] - t["fim"] <= 0.25:
+                t["fim"] = prox["inicio"]
+                t["duracao"] = round(t["fim"] - t["inicio"], 3)
+    bons = [t for t in textos if t["confianca"] >= 0.9 and (t["duracao"] >= 0.25 or t["_seq"]) and not borda(t)]
     base = [t for t in bons if t["tipo"] in ("legenda", "título")] or bons
     familia = None
     if base:
@@ -136,17 +175,25 @@ def marca_uso(textos):
         ky = max(peso, key=peso.get)
         membros = [t for t in base if (round(t["centro"]["y"] / 0.05), _classe_luz(t["cor"])) == ky]
         familia = {"cx": sum(t["centro"]["x"] for t in membros) / len(membros),
-                   "cy": sum(t["centro"]["y"] for t in membros) / len(membros), "luz": ky[1]}
+                   "cy": sum(t["centro"]["y"] for t in membros) / len(membros), "luz": ky[1],
+                   "cor": max(membros, key=lambda t: t["duracao"] * t["confianca"])["cor"]}
     for t in textos:
-        ok = t["confianca"] >= 0.8 and t["duracao"] >= 0.25 and not borda(t)
+        ok = t["confianca"] >= 0.8 and (t["duracao"] >= 0.25 or t.pop("_seq", False)) and not borda(t)
         perto = familia is not None and abs(t["centro"]["y"] - familia["cy"]) <= 0.1 \
             and abs(t["centro"]["x"] - familia["cx"]) <= 0.2 and _classe_luz(t["cor"]) == familia["luz"]
         if perto:
             t["usar"] = ok
         elif t["tipo"] in ("legenda", "título"):
             t["usar"] = ok and t["confianca"] >= 0.9
+            # legenda no mesmo lugar da família com cor de outra classe: a cor foi medida no fundo (letra fina,
+            # vídeo granulado). Usa a cor da família e avisa
+            if t["usar"] and familia is not None and abs(t["centro"]["y"] - familia["cy"]) <= 0.1 \
+                    and _classe_luz(t["cor"]) != familia["luz"]:
+                t["cor_medida"], t["cor"] = t["cor"], familia["cor"]
         else:
             t["usar"] = False
+    for t in textos:
+        t.pop("_seq", None)
     for t in textos:
         if not t["usar"]:
             continue
@@ -159,6 +206,70 @@ def marca_uso(textos):
             if junto and len(a) < len(b) and a and a in b:
                 t["usar"] = False
                 break
+
+
+def _rgb(hexa):
+    try:
+        h = str(hexa).lstrip("#")
+        return tuple(int(h[k:k + 2], 16) for k in (0, 2, 4))
+    except (ValueError, TypeError):
+        return None
+
+
+def destaques_por_palavra(ref, textos):
+    """texto com palavra em outra cor: descobre QUAL palavra, olhando o quadro do meio do texto. Mede a cor dos
+    pixels de cada palavra (a largura de cada palavra é estimada pelo tamanho das letras)."""
+    import numpy as np
+    from efeitos import fonte as _fonte
+    f100 = _fonte(100)
+    for t in textos:
+        hl, fl = _rgb(t.get("cor_destaque")), _rgb(t.get("cor"))
+        if not hl or not fl or not t.get("usar"):
+            continue
+        meio = (t["inicio"] + t["fim"]) / 2
+        r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{meio:.3f}", "-i", str(ref), "-frames:v", "1", "-f", "rawvideo",
+                            "-pix_fmt", "rgb24", "-"], capture_output=True)
+        w_h = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                              "-of", "csv=p=0", str(ref)], capture_output=True, text=True).stdout.strip().split(",")
+        try:
+            W, H = int(w_h[0]), int(w_h[1])
+            img = np.frombuffer(r.stdout, np.uint8).reshape(H, W, 3).astype(np.float32)
+        except (ValueError, IndexError):
+            continue
+        c = t["caixa"]
+        x0, y0 = int(c["x"] * W), int(c["y"] * H)
+        x1, y1 = int((c["x"] + c["largura"]) * W), int((c["y"] + c["altura"]) * H)
+        crop = img[max(0, y0):y1, max(0, x0):x1]
+        if crop.size == 0:
+            continue
+        dh = np.linalg.norm(crop - np.array(hl, np.float32), axis=2)
+        df = np.linalg.norm(crop - np.array(fl, np.float32), axis=2)
+        mh, mf = (dh < 70) & (dh < df), (df < 70) & (df < dh)
+        linhas = t.get("linhas") or [t["texto"]]
+        banda = crop.shape[0] / max(1, len(linhas))
+        achou = []
+        for li, ln in enumerate(linhas):
+            pal = ln.split()
+            if not pal:
+                continue
+            b0, b1 = int(li * banda), int((li + 1) * banda)
+            cols = np.where((mh[b0:b1] | mf[b0:b1]).any(axis=0))[0]
+            if cols.size < 4:
+                continue
+            ca, cb = int(cols[0]), int(cols[-1]) + 1
+            larg = [f100.getlength(w) for w in pal]
+            esp = f100.getlength(" ")
+            total = sum(larg) + esp * (len(pal) - 1)
+            x = 0.0
+            for w, lw in zip(pal, larg):
+                xa = ca + (cb - ca) * x / total
+                xb = ca + (cb - ca) * (x + lw) / total
+                x += lw + esp
+                hsum = int(mh[b0:b1, int(xa):int(xb) + 1].sum())
+                fsum = int(mf[b0:b1, int(xa):int(xb) + 1].sum())
+                if hsum > max(8, 0.6 * fsum):
+                    achou.append({"palavra": w, "linha": li + 1, "cor": t["cor_destaque"]})
+        t["destaques"] = achou
 
 
 def efeitos_por_plano(ef, n_planos):
@@ -219,6 +330,7 @@ def cmd_gerar(a):
                        "duracao": round(float(s["end"]) - float(s["start"]), 3),
                        "quadro_inicio": q0, "quadro_fim": q1, "quadros": q1 - q0,
                        "transicao_entrada": s.get("transition_in") or ("start" if i == 1 else "cut"),
+                       "transicao": transicao_de(s, i),
                        "batidas": s.get("beats") or [], "efeitos": [], "movimento": [], "descricao": ""})
     evs = efeitos_por_plano(ef, len(planos)) if ef else None
     avisos = []
@@ -227,9 +339,24 @@ def cmd_gerar(a):
     elif evs is None:
         avisos.append("os planos do efeitos.json não batem com os do rea-video: rode o efeitos.py com --cortes da receita.")
     else:
+        # flash de transição: quantos quadros o estouro de luz dura de verdade (o trecho da transição costuma ser maior)
+        lum = [q["luma"] for q in ef.get("por_quadro") or []]
+        for p in planos:
+            if p["transicao"]["tipo"] == "flash" and lum:
+                q = int(round(p["inicio"] * fps))
+                k0 = max(0, q - 4)
+                pico = max(range(k0, min(len(lum), q + 6)), key=lambda k: lum[k])
+                base = min(lum[max(0, pico - 6):pico] or [lum[pico]])
+                meio = base + (lum[pico] - base) / 2
+                a_, b_ = pico, pico
+                while a_ > 0 and lum[a_ - 1] > meio:
+                    a_ -= 1
+                while b_ + 1 < len(lum) and lum[b_ + 1] > meio:
+                    b_ += 1
+                p["transicao"]["largura_q"] = b_ - a_ + 1
         for p, E in zip(planos, evs):
             for e in E:
-                item = {k: v for k, v in e.items() if k in ("tipo", "q", "t", "valor", "txt")}
+                item = {k: v for k, v in e.items() if k in CAMPOS_EFEITO}
                 if "t" in item:
                     item["t_no_plano"] = round(item["t"] - p["inicio"], 3)
                 (p["movimento"] if e["tipo"] in MOVIMENTO else p["efeitos"]).append(item)
@@ -249,6 +376,7 @@ def cmd_gerar(a):
         duvidas.sort(key=lambda d: d["t"])
 
     textos = textos_da_decomposicao(b, planos)
+    destaques_por_palavra(a.ref, textos)
     for p in planos:
         p["textos"] = [t["n"] for t in textos if t["plano"] == p["n"]]
 
@@ -333,7 +461,19 @@ def cmd_md(caminho):
     r["textos"].sort(key=lambda t: (t["inicio"], t["n"]))
     for pl in r["planos"]:
         pl["duracao"] = round(pl["fim"] - pl["inicio"], 3)
+        tr = pl.get("transicao") or {"tipo": pl.get("transicao_entrada") or "cut", "inicio": pl["inicio"], "fim": pl["inicio"]}
+        if pl.get("transicao_entrada") and pl["transicao_entrada"] != tr.get("tipo") and not pl.get("transicao"):
+            tr["tipo"] = pl["transicao_entrada"]
+        tr["duracao"] = round(max(0.0, float(tr.get("fim", pl["inicio"])) - float(tr.get("inicio", pl["inicio"]))), 3)
+        tr["auto"] = tr["tipo"] in TRANSICOES_AUTO
+        pl["transicao"] = tr
+        pl["transicao_entrada"] = tr["tipo"]
+        for e in pl.get("efeitos", []):
+            if "t" in e:   # "t" (no vídeo todo) manda: depois de dividir ou mover um plano, o tempo dentro dele muda
+                e["t_no_plano"] = round(float(e["t"]) - pl["inicio"], 3)
         pl["textos"] = [t["n"] for t in r["textos"] if t["plano"] == pl["n"]]
+    r["resumo"]["transicoes"] = {k: sum(1 for pl in r["planos"] if pl["transicao_entrada"] == k)
+                                 for k in {pl["transicao_entrada"] for pl in r["planos"]}}
     r["resumo"]["planos"] = len(r["planos"])
     r["resumo"]["textos"] = len(r["textos"])
     r["resumo"]["duracao_media_plano"] = round(r["ref"]["duracao"] / max(1, len(r["planos"])), 2)
@@ -342,6 +482,17 @@ def cmd_md(caminho):
     (p.parent / "textos.srt").write_text("\n".join(f"{t['n']}\n{hhmmss(t['inicio'])} --> {hhmmss(t['fim'])}\n{t['texto']}\n"
                                                   for t in r["textos"] if t.get("usar", True)), encoding="utf-8")
     print(f"receita atualizada: {p.parent / 'receita.md'}")
+
+
+def nome_transicao(p):
+    tr = p.get("transicao") or {"tipo": p["transicao_entrada"]}
+    nome = TRANSICAO.get(tr["tipo"], tr["tipo"])
+    extra = [DIRECAO.get(tr.get("direcao"), tr.get("direcao"))] if tr.get("direcao") else []
+    if tr.get("via"):
+        extra.append("pelo branco" if tr["via"] == "white" else "pelo preto")
+    if float(tr.get("duracao") or 0) > 0:
+        extra.append(f"{float(tr['duracao']):.2f} s")
+    return nome + (f" ({', '.join(extra)})" if extra else "")
 
 
 def markdown(r):
@@ -366,17 +517,27 @@ def markdown(r):
         L.append("- Som: " + (", ".join(som) if som else "sem música nem voz detectadas"))
     else:
         L.append("- Som: o vídeo não tem áudio")
-    L += ["", "## Planos", "", "| Nº | início | fim | duração | entra com | efeitos medidos | texto na tela | o que aparece |",
+    L += ["", "## Planos", "", "| Nº | início | fim | duração | entra com | efeitos de edição | texto na tela | o que aparece |",
           "|---|---|---|---|---|---|---|---|"]
     tx = {t["n"]: t for t in r["textos"]}
     for p in r["planos"]:
-        ef = "; ".join(e["txt"] for e in p["efeitos"]) or "nenhum"
+        ef = "; ".join(e["txt"] + ("" if e["tipo"] in AUTOMATICOS else " [no editor]") for e in p["efeitos"]) or "nenhum"
         mv = "; ".join(e["txt"] for e in p["movimento"])
         if mv:
-            ef += f" (câmera: {mv})"
-        txt = " / ".join(tx[n]["texto"].replace("\n", " ") for n in p["textos"] if tx[n].get("usar")) or ""
-        L.append(f"| {p['n']} | {p['inicio']:.2f} | {p['fim']:.2f} | {p['duracao']:.2f} s | {TRANSICAO.get(p['transicao_entrada'], p['transicao_entrada'])} "
+            ef += f" (câmera, é do take: {mv})"
+        txt = " / ".join(tx[n]["texto"].replace("\n", " ") for n in p["textos"] if n in tx and tx[n].get("usar")) or ""
+        L.append(f"| {p['n']} | {p['inicio']:.2f} | {p['fim']:.2f} | {p['duracao']:.2f} s | {nome_transicao(p)} "
                  f"| {ef} | {txt} | {p['descricao']} |")
+    trs = [p for p in r["planos"] if (p.get("transicao") or {}).get("tipo", p["transicao_entrada"]) not in ("start", "cut", "jump")]
+    if trs:
+        L += ["", "## Transições", "", "| entra no plano | tipo | direção | de | até | duração | montagem automática |", "|---|---|---|---|---|---|---|"]
+        for p in trs:
+            tr = p.get("transicao") or {"tipo": p["transicao_entrada"], "inicio": p["inicio"], "fim": p["inicio"], "duracao": 0}
+            d = DIRECAO.get(tr.get("direcao"), tr.get("direcao") or "")
+            if tr.get("via"):
+                d = (d + " " if d else "") + ("pelo branco" if tr["via"] == "white" else "pelo preto")
+            L.append(f"| {p['n']} | {TRANSICAO.get(tr['tipo'], tr['tipo'])} | {d} | {float(tr['inicio']):.2f} | {float(tr['fim']):.2f} "
+                     f"| {float(tr.get('duracao') or 0):.2f} s | {'sim' if tr['tipo'] in TRANSICOES_AUTO else 'não: fazer no editor'} |")
     if r["textos"]:
         L += ["", "## Textos na tela", "", "Coluna \"rascunho\": sim = entra na montagem automática (palpite; texto de placa ou tela do cenário fica como não).", "",
               "| Nº | de | até | texto | tipo | posição | tamanho | cor | entra / sai | rascunho |", "|---|---|---|---|---|---|---|---|---|---|"]
@@ -384,6 +545,14 @@ def markdown(r):
             cor = t["cor_nome"] or t["cor"]
             if t["contorno"]:
                 cor += f" com contorno {t['contorno']}"
+            if t.get("fundo"):
+                cor += f", caixa {t['fundo']} atrás"
+            if t.get("destaques"):
+                cor += ", destaque: " + ", ".join(f"\"{d['palavra']}\" em {d['cor']}" for d in t["destaques"])
+            elif t.get("cor_destaque"):
+                cor += f", alguma palavra em {t['cor_destaque']} (conferir qual)"
+            if t.get("sombra"):
+                cor += ", com sombra"
             incerto = " (leitura incerta)" if t["confianca"] < 0.85 else ""
             L.append(f"| {t['n']} | {t['inicio']:.2f} | {t['fim']:.2f} | {t['texto'].replace(chr(10), ' / ')}{incerto} | {t['tipo']} | {t['posicao']} "
                      f"| {t['altura_linha'] * 100:.1f}% da altura | {cor} | {ENTRADA.get(t['entrada'], t['entrada'])} / {SAIDA.get(t['saida'], t['saida'])} "
@@ -407,8 +576,10 @@ def markdown(r):
     if ac["textos_incertos"]:
         L.append(f"- Textos com leitura incerta (corrigir olhando o quadro): {', '.join(str(n) for n in ac['textos_incertos'])}")
     for p in r["planos"]:
-        if p["transicao_entrada"] not in ("start", "cut", "jump", "flash", "fade"):
+        if p["transicao_entrada"] not in TRANSICOES_AUTO:
             L.append(f"- Plano {p['n']} entra com {TRANSICAO.get(p['transicao_entrada'], p['transicao_entrada'])}: a montagem automática faz corte seco; faça essa transição no editor.")
+        elif p["transicao_entrada"] not in ("start", "cut", "jump"):
+            L.append(f"- Plano {p['n']} entra com {nome_transicao(p)}: confirme olhando a tira de quadros em volta de {p['inicio']:.2f} s.")
         for e in p["efeitos"]:
             if e["tipo"] not in AUTOMATICOS:
                 L.append(f"- Plano {p['n']}: {e['txt']}. A montagem automática não faz este; faça no editor.")

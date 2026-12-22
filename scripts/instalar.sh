@@ -67,6 +67,11 @@ echo
 # ---------- 1. ffmpeg ----------
 if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
   ok "ffmpeg encontrado"
+  # transições com sobreposição usam o filtro xfade (ffmpeg 4.3 ou mais novo); cortina "cobrir/revelar" pede o 7
+  filtros_ff="$(ffmpeg -hide_banner -filters 2>/dev/null || true)"   # em variável: grep -q fecha o cano cedo e o pipefail acusaria erro
+  if ! printf '%s' "$filtros_ff" | grep " xfade " >/dev/null; then
+    aviso "Seu ffmpeg é antigo (sem o filtro xfade): as transições vão sair como corte seco. Atualize o ffmpeg para ter as transições."
+  fi
 else
   erro "Falta o ffmpeg (programa gratuito que lê e grava vídeo)."
   dica_ffmpeg
