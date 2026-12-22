@@ -1,0 +1,17 @@
+{
+  "name": "recriar-video",
+  "owner": {
+    "name": "Arthur Mendes",
+    "url": "https://github.com/ArthurMendesArt"
+  },
+  "metadata": {
+    "description": "Skill que recria a edição de vídeos curtos com os seus clipes."
+  },
+  "plugins": [
+    {
+      "name": "recriar-video",
+      "source": "./",
+      "description": "Recria a edição de qualquer vídeo curto (Reels, TikTok, Shorts) com os seus clipes, tudo local."
+    }
+  ]
+}

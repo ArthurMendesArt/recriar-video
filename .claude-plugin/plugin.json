@@ -1,0 +1,14 @@
+{
+  "name": "recriar-video",
+  "displayName": "Recriar vídeo",
+  "version": "1.0.0",
+  "description": "Recria a edição de qualquer vídeo curto (Reels, TikTok, Shorts) com os seus clipes: analisa cortes, textos, efeitos e música, escreve a receita plano a plano, monta um rascunho e compara com a referência. Tudo local.",
+  "author": {
+    "name": "Arthur Mendes",
+    "url": "https://github.com/ArthurMendesArt"
+  },
+  "homepage": "https://github.com/ArthurMendesArt/recriar-video",
+  "repository": "https://github.com/ArthurMendesArt/recriar-video",
+  "license": "MIT",
+  "keywords": ["video", "reels", "tiktok", "shorts", "edicao", "capcut", "remake"]
+}
