@@ -13,6 +13,7 @@ A análise grava, na pasta do vídeo (`./recriar-video/<nome>/`):
 | `rea/` | decomposição completa do rea-video (`VIDEO.md` é a porta de entrada; `report.html` é o relatório para gente) |
 | `rea/stems/` | o som separado: `original.wav`, `vocals.wav` (voz), `music.wav` (música), `effects.wav` (efeitos sonoros) |
 | `efeitos/` | medição quadro a quadro: `efeitos.txt`, `curvas.png` e folhas `quadros-NN.jpg` com todos os quadros |
+| `fontes.log`, `recorte.log` | a fonte instalada mais parecida com cada texto e os textos que passam atrás da pessoa |
 
 Depois de corrigir o `receita.json` à mão, rode `receita.py md <receita.json>`: ele confere os números e reescreve
 o `receita.md` e o `textos.srt`.
@@ -53,7 +54,8 @@ o `receita.md` e o `textos.srt`.
 |---|---|
 | `tipo` | `start` (primeiro plano), `cut` (corte seco), `jump` (corte no mesmo enquadramento), `flash`, `fade`, `dissolve` (fusão), `wipe` (cortina), `slide` (deslizar/empurrar), `whip` (chicote), `zoom`, `spin` (giro), `blur` (desfoque), `glitch`, `shake` (tremida); `effect`, `morph`, `match`, `mg_transition` não saem automáticos |
 | `inicio`, `fim` | trecho (em segundos, no vídeo todo) em que a imagem passa de um plano para o outro; o corte fica dentro dele |
-| `direcao` | `left`, `right`, `up`, `down` (cortina, deslizar, chicote); `center_out` ou `edges_in` (cortina em círculo) |
+| `direcao` | `left`, `right`, `up`, `down` (cortina, deslizar, chicote); `center_out` ou `edges_in` (cortina em círculo). No chicote, `right` = a imagem corre para a direita |
+| `lado_medido` | chicote: `true` quando o lado veio da medida nos quadros (o perfil da imagem deslizando antes do corte), não do palpite do detector |
 | `via` | `black` ou `white` (fade pelo preto ou pelo branco) |
 | `largura_q` | flash: quantos quadros o clarão dura (medido na análise); chicote: quantos quadros o borrão dura (a análise põe o trecho do detector; confira na tira e corrija, costuma ser 2 a 4) |
 | `modo` | deslizar: `push` (empurra os dois), `cover` (o novo cobre), `reveal` (o velho sai e revela) |
@@ -67,7 +69,7 @@ O que a montagem faz com cada transição (a duração vem de `inicio` e `fim`; 
 | `flash` | trecho de 3+ quadros: passa pelo branco; mais curto: clarão no começo do plano |
 | `wipe` | cortina reta na `direcao`, ou círculo abrindo/fechando |
 | `slide` | empurrar, cobrir ou revelar na `direcao` (cobrir/revelar pedem ffmpeg 7; no antigo vira empurrar) |
-| `whip` | nos `largura_q` quadros em volta do corte a imagem corre para o lado da `direcao` com borrão de movimento forte (sem cópia dobrada); a comparação mede o borrão no eixo certo e a duração em até 2 quadros |
+| `whip` | nos `largura_q` quadros em volta do corte a imagem corre para o lado da `direcao` com borrão de movimento forte (sem cópia dobrada); a comparação mede o borrão no eixo certo, a duração em até 2 quadros e o lado (esquerda ou direita) quando dá para medir nos dois vídeos |
 | `zoom` | o plano que sai amplia e borra, o que entra chega ampliado e assenta |
 | `spin` | gira um quarto de volta saindo e entrando, com borrão |
 | `blur` | desfoca saindo e foca entrando |
@@ -82,15 +84,19 @@ O que a montagem faz com cada transição (a duração vem de `inicio` e `fim`; 
 | `pb` | preto e branco: o plano inteiro, ou só um trecho | `t`, `dur` (sem eles: o plano todo) | sim |
 | `pb_para_cor`, `cor_para_pb` | a cor aparece (ou some) no meio do take | `t`, `valor` (quadros da troca), `dur` | sim |
 | `rampa_saturacao` | a cor cresce ou some aos poucos (cor animada) | `t`, `dur`, `de`, `para` (0 = sem cor, 1 = cor cheia do clipe); `pontos` = a curva quadro a quadro medida na referência (a montagem refaz a mesma forma) | sim |
-| `flash` | clarão rápido | `t`, `largura_q` (quadros de clarão; padrão 1) | sim |
+| `flash` | clarão rápido (ou a imagem parada que clareia de uma vez) | `t`, `largura_q` (quadros de clarão; padrão 1), `forma`: sem ela branco liso; `radial` = zoom radial (riscos saindo do centro, imagem clara sem cor); `oval` = miolo estourado e borda cinza, com `luz_miolo` e `luz_canto` medidas (0 a 255) | sim (a comparação confere a forma) |
 | `fade_in`, `fade_out` | entra do preto (ou branco), sai para o preto (ou branco) | `valor` (quadros), `cor`: `branco` | sim |
-| `tela_preta` | plano todo de uma cor (preto por padrão) | `cor` (ex. `#0000ff` para a tela azul de fita) | sim (não gasta clipe) |
-| `negativo` | quadros com as cores invertidas (piscando ou no corte) | `t`, `dur` | sim |
-| `tingido` | imagem toda de uma cor (filtro vermelho, amarelo, visão noturna verde) | `t`, `dur`, `cor`, `forca` (1 forte, 0,5 leve) | sim |
+| `tela_preta` | plano todo de uma cor (preto por padrão), com ou sem texto por cima | `cor` (ex. `#0000ff` para a tela azul de fita) | sim (não gasta clipe). A análise separa sozinha a piscada preta de 1 quadro e a tela de cor que estavam grudadas no plano vizinho |
+| `negativo` | quadros com as cores invertidas (piscando ou no corte) | `t`, `dur`, `luz` (luz média do quadro invertido na referência: a montagem acerta a força pelo clipe, para o negativo de um clipe claro não sair fraco), `sem_cor` (negativo cinza) ou `saturacao` (0 a 1: quanto de cor o negativo guarda comparado com os quadros vizinhos) | sim; o texto claro some quase todo nos quadros em negativo, como na referência (`"ignora_negativo": true` no texto desliga) |
+| `tingido` | imagem toda de uma cor (filtro vermelho, amarelo, visão noturna verde, que a análise acha mesmo quando cobre o plano todo) ou de duas cores (sombra de uma cor, luz de outra) | `t`, `dur`, `cor`, `forca` (1 forte, 0,5 leve); `sombra` e `luz` (hexadecimal) = filtro de duas cores (mapa de gradiente), medidas na análise | sim (a comparação confere a cor e, com `sombra` e `luz`, as duas cores) |
 | `desfoque` | quadros borrados | `t`, `valor` (quadros) | sim |
 | `rgb_split` | canais de cor separados o plano todo | | sim |
-| `glitch` | rajada curta de canais separados e ruído | `t`, `dur` | sim |
-| `vinheta` | cantos escuros | `valor` | sim |
+| `glitch` | rajada curta de canais separados e ruído | `t`, `dur`; `modo: "fita"` = fita VHS rasgando (faixas da imagem pulando de lado, linhas de ruído, cor sangrando), que a análise acha sozinha, com `amplitude` (quanto as faixas pulam, fração da largura, medida nas linhas de quebra) e `sem_cor` (fita em preto e branco) | sim |
+| `borrao_velocidade` | rastro: a imagem vira um borrão forte de velocidade por alguns quadros (você escreve; a análise não separa do borrão da câmera) | `t`, `dur`, `valor` (ângulo: 0 horizontal, 90 vertical) | sim |
+| `silhueta` | a pessoa vira uma cor chapada (você escreve; a análise não reconhece) | `cor` (padrão branco) | sim, com o recorte da pessoa |
+| `fundo_liso` | o fundo vira uma cor lisa e a pessoa fica (você escreve) | `cor` (padrão preto) | sim, com o recorte da pessoa |
+| `cartao` | cartão: fundo liso (branco) com o vídeo numa caixa pequena e texto ao lado | `cor` (do fundo), `caixa` {x, y, largura, altura} da imagem, de 0 a 1; `caixas` = pontos `{t, x, y}` quando o cartão anda; `folga` = espaço entre a foto e a coluna de palavras (fração da largura, padrão 0,006) | sim: o clipe entra na caixa; os textos do cartão vêm marcados `no_cartao`, em coluna à esquerda, com o mesmo tamanho, e andam junto com a caixa, à direita dela |
+| `vinheta` | cantos escuros | `valor`; a análise só marca quando os cantos escuros aparecem em quase todo o vídeo (`video_todo`): cena escura num plano só fica de fora | sim |
 | `barras` | faixas pretas em cima e embaixo | `valor` (fração da altura) | sim |
 | `barras_animadas` | faixas pretas que entram ou saem | `t`, `dur`, `de`, `para` | sim |
 | `zoom_edicao` | zoom feito na edição (escala muda sem a perspectiva mudar) | `t`, `dur`, `de`, `para` (escala), `curva` (`linear`, `suave`, `desacelera`, `acelera`), `centro` {x, y} | sim |
@@ -98,7 +104,7 @@ O que a montagem faz com cada transição (a duração vem de `inicio` e `fim`; 
 | `escala` | o plano todo ampliado (zoom fixo) | `valor`, `centro` | sim |
 | `tremida_edicao` | tremida adicionada (vai e vem forte de poucos quadros) | `t`, `dur`, `valor` (fração da largura) | sim |
 | `congelado` | quadro congelado no meio do plano | `t`, `dur` | sim |
-| `grao` | grão de filme | `valor` | sim |
+| `grao` | grão de filme | `valor`; a análise mede no vídeo todo (`video_todo`) | sim |
 | `espelhado` | imagem espelhada (você escreve) | | sim |
 | `tela_dividida` | tela em 2 partes com clipes diferentes | `orientacao` (`vertical` = lado a lado, `horizontal` = em cima e embaixo), `posicao` | sim, com o próximo clipe |
 | `rampa_velocidade` (em `movimento`) | o movimento acelera ou desacelera: pode ser speed ramp | | só como aviso; se confirmar nos quadros, escreva `velocidade` no plano |
@@ -106,9 +112,8 @@ O que a montagem faz com cada transição (a duração vem de `inicio` e `fim`; 
 Qualquer efeito aceita `"conferido": true` quando quem revisou viu o efeito na tira de quadros, mas a comparação não
 consegue confirmar que ele existe na referência (ela avisa "a referência não mostra isso"). Use só depois de olhar.
 
-Não saem automáticos (a receita lista e o passo a passo ensina no editor): texto atrás da pessoa, recorte da pessoa
-(silhueta colorida, fundo trocado), dois vídeos sobrepostos com máscara, objeto rastreado, quadro dentro de quadro
-(PIP) com borda animada, efeito 3D e qualquer coisa gerada por IA.
+Não saem automáticos (a receita lista e o passo a passo ensina no editor): fundo trocado por outra imagem ou vídeo,
+dois vídeos sobrepostos com máscara, objeto rastreado, morph entre rostos, efeito 3D e qualquer coisa gerada por IA.
 
 ### Texto
 
@@ -127,7 +132,10 @@ Não saem automáticos (a receita lista e o passo a passo ensina no editor): tex
 | `fundo` | cor da caixa atrás do texto (hexadecimal) ou `null` |
 | `sombra` | `true` (ou uma cor) desenha sombra atrás das letras |
 | `peso` | grossura do traço medida; abaixo de 0,07 a montagem usa fonte normal, acima usa negrito |
-| `fonte` | opcional: caminho de um arquivo de fonte só para este texto (serifa, manuscrita, condensada); a análise não reconhece a fonte, quem revisa escolhe a mais parecida que a pessoa tem |
+| `fonte` | arquivo de fonte deste texto. A análise compara a letra recortada da referência com todas as fontes instaladas e põe a mais parecida (`fonte_nome`, `fonte_nota` de 0 a 1, `fonte_indice` para estilo dentro de .ttc, `fonte_variacao` para o peso dentro de uma fonte variável, `espaco` para o espaço entre letras medido (fração do tamanho, negativo = letras juntas), `fontes_parecidas`). Entram na comparação as fontes do computador e as livres que o instalador baixa para `~/.recriar-video/fontes`; a mesma palavra repetida na mesma cor e tamanho fica com uma fonte só; `fonte_livre` sugere uma fonte gratuita do mesmo estilo (Google Fonts) para quem quiser instalar. Erra quando o recorte da letra sai sujo: confira o estilo na tira |
+| `alinhamento` | `esquerda`: a palavra começa no `x` da caixa (coluna); sem ele, centralizada no `centro` |
+| `tamanho` | `altura`: tamanho pela altura da linha, igual para o bloco todo (cartão, lista); sem ele, pela largura lida |
+| `atras` | `true`: o texto passa atrás da pessoa (a montagem recorta a pessoa do clipe e põe por cima do texto). A análise marca sozinha, e junta as metades de um título que a pessoa corta no meio (as letras escondidas não foram lidas: confira o `texto`) |
 | `entrada` | `cut`, `fade`, `pop` (cresce), `slide` (desliza), `reveal` ou `palavra` (palavra por palavra), `maquina` (letra por letra), `piscar` |
 | `entrada_direcao` | de onde o `slide` vem: `de_baixo` (padrão), `de_cima`, `da_esquerda`, `da_direita` |
 | `saida` | `cut_out`, `fade_out`, `pop_out`, `slide_out`, `piscar_out`; `saida_direcao`: `para_cima` (padrão), `para_baixo`, `para_esquerda`, `para_direita` |

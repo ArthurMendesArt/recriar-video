@@ -144,6 +144,78 @@ else
   ok "pacotes instalados"
 fi
 
+# ---------- 5. recorte da pessoa (texto atrás da pessoa) ----------
+# Modelo de segmentação de pessoa do MediaPipe (Apache-2.0, 250 KB), tirado do pacote oficial no PyPI (versão fixa; o
+# pacote de Linux serve em qualquer sistema porque só o arquivo do modelo é aproveitado) e conferido pelo SHA-256. Roda no OpenCV que já está instalado. Sem ele, só o texto atrás da pessoa fica na frente.
+MP_MODELO="$BASE/modelos/selfie_segmentation.tflite"
+if "$PY_VENV" - "$MP_MODELO" >>"$BASE/instalacao.log" 2>&1 <<'PYMP'
+import hashlib, subprocess, sys, tempfile, zipfile
+from pathlib import Path
+VERSAO, SHA = "0.10.21", "9ee168ec7c8f2a16c56fe8e1cfbc514974cbbb7e434051b455635f1bd1462f5c"
+destino = Path(sys.argv[1])
+if destino.exists() and hashlib.sha256(destino.read_bytes()).hexdigest() == SHA:
+    sys.exit(0)
+print("baixando o modelo de recorte da pessoa (pacote mediapipe do PyPI, ~35 MB de download; fica só 250 KB)")
+with tempfile.TemporaryDirectory() as tmp:   # a pasta temporária some sozinha no fim
+    subprocess.run([sys.executable, "-m", "pip", "download", "--no-deps", "--only-binary=:all:", "--python-version", "3.12",
+                    "--platform", "manylinux_2_28_x86_64", "--platform", "manylinux_2_17_x86_64", "--platform", "manylinux2014_x86_64",
+                    f"mediapipe=={VERSAO}", "-d", tmp], check=True)
+    whl = next(Path(tmp).glob("mediapipe-*.whl"))
+    with zipfile.ZipFile(whl) as z:
+        dados = z.read("mediapipe/modules/selfie_segmentation/selfie_segmentation.tflite")
+if hashlib.sha256(dados).hexdigest() != SHA:
+    sys.exit("o modelo baixado não confere com o SHA-256 esperado")
+destino.write_bytes(dados)
+PYMP
+then
+  ok "modelo de recorte da pessoa (texto atrás da pessoa)"
+else
+  aviso "Não consegui o modelo de recorte da pessoa (sem internet?). Texto atrás da pessoa vai sair na frente; o resto funciona."
+fi
+
+# ---------- 6. fontes livres (licença OFL) ----------
+# Um conjunto pequeno de fontes do repositório google/fonts, num commit fixo e conferidas pelo SHA-256, para os estilos
+# que costumam faltar no computador (manuscrita fina, redonda geométrica, serifa itálica leve, itálico de legenda).
+# Ficam só na pasta da skill ($BASE/fontes): nada é instalado no sistema. O fontes.py compara contra elas também.
+if "$PY_VENV" - "$BASE/fontes" >>"$BASE/instalacao.log" 2>&1 <<'PYFONTES'
+import hashlib, sys, urllib.parse, urllib.request
+from pathlib import Path
+COMMIT = "ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9"
+FONTES = {
+    "greatvibes/GreatVibes-Regular.ttf": "8d509802186f1b51572531ecf313e8098f9a5bfdfaca93f0c9b34467f9982d15",
+    "pinyonscript/PinyonScript-Regular.ttf": "4aab130a6ed27f8b8117738c84a5602edf9300cdcc0651a9a65bf96f451ac29a",
+    "varelaround/VarelaRound-Regular.ttf": "e1e47eb66dbc2ddc106661338e712d9176c9e83c669a82fde155324823d03aa2",
+    "quicksand/Quicksand[wght].ttf": "39c9b64223561f56aaff6062a6f04063c4fc86809ad6768722c06614d977e1cc",
+    "nunito/Nunito[wght].ttf": "bb55a5ca5c2042335b3991af27c4d0705d0ef41cac6164ac737fd8f2a1e85207",
+    "fredoka/Fredoka[wdth,wght].ttf": "2ba02e68b152868aef9ba28e24b3648c7d457fe6f25c761f2c2c53fb61a73fc8",
+    "cormorantgaramond/CormorantGaramond-Italic[wght].ttf": "0f48ea6abb2084537854f7174c470991a463b13036309e3b50a81511611c530d",
+    "playfairdisplay/PlayfairDisplay-Italic[wght].ttf": "a5e26dc5e2e77fb2803a0bf02fd4f81ee136ec8dea863ccdb0c59a263b21378b",
+    "poppins/Poppins-Italic.ttf": "4fa76ae75b40f926420514044722cb97f32186cafd3b38263cc34dad7174d46d",
+    "poppins/Poppins-MediumItalic.ttf": "765addf6c7c11ec3c54325cacd68cabd05df8e4b6455302d812a9b9bafd1c614",
+    "poppins/Poppins-SemiBoldItalic.ttf": "16bb118aa232c9a13fa238027d24d7854dd1a1d9cbaf99b17fec4388d56b432c",
+}
+pasta = Path(sys.argv[1]); pasta.mkdir(parents=True, exist_ok=True)
+falhou = 0
+for caminho, sha in FONTES.items():
+    destino = pasta / caminho.split("/")[-1]
+    if destino.exists() and hashlib.sha256(destino.read_bytes()).hexdigest() == sha:
+        continue
+    url = f"https://raw.githubusercontent.com/google/fonts/{COMMIT}/ofl/{urllib.parse.quote(caminho)}"
+    try:
+        dados = urllib.request.urlopen(url, timeout=60).read()
+    except OSError as e:
+        print(f"não baixou {caminho}: {e}"); falhou += 1; continue
+    if hashlib.sha256(dados).hexdigest() != sha:
+        print(f"{caminho} não confere com o SHA-256 esperado: descartado"); falhou += 1; continue
+    destino.write_bytes(dados)
+sys.exit(1 if falhou else 0)
+PYFONTES
+then
+  ok "fontes livres para comparar a letra (pasta da skill, nada no sistema)"
+else
+  aviso "Não consegui todas as fontes livres (sem internet?). A comparação usa só as fontes do computador; o resto funciona."
+fi
+
 date "+%Y-%m-%d %H:%M" > "$BASE/.instalado"
 
 echo

@@ -111,3 +111,11 @@ print da tela.
 | texto palavra por palavra / letra por letra | Animação de entrada "Máquina de escrever" | texto com animação de revelação (Essential Graphics) | Text+ com "Write On" |
 | palavra destacada (`destaques`) | selecione só a palavra e troque a cor | selecione a palavra no texto e troque a cor | Text+ com cor por caractere (Character Level Styling) |
 | caixa atrás (`fundo`) | "Fundo" do texto | "Plano de fundo" do texto | Text+ > Shading > Background |
+| negativo (`negativo`) | efeito "Inverter" / "Negativo" no quadro | efeito "Inverter" no trecho | efeito "Invert" no trecho |
+| filtro de duas cores (`tingido` com `sombra` e `luz`) | "Ajustar" > Saturação 0 e "Curvas"/"HSL" puxando sombra para uma cor e luz para outra | Lumetri > "Saturação" 0 + "Rodas de cor" (sombra e realce) | página Color: Saturação 0 + rodas Lift e Gain com as duas cores |
+| flash `radial` | efeito "Zoom de desfoque" / "Desfoque radial" de 1 quadro, clareado | "Desfoque de câmera" radial (ou Zoom Blur de terceiros) num quadro clareado | efeito "Zoom Blur" (versão paga) ou Fusion "Directional Blur" no modo zoom |
+| flash `oval` | um quadro com desfoque forte, mais claro, e vinheta | "Desfoque gaussiano" + Lumetri Exposição + Vinheta num quadro | "Gaussian Blur" + Lift/Gain + "Vignette" num quadro |
+| glitch de fita (`modo: fita`) | efeito "VHS" / "Fita" / "Glitch de linhas" | três camadas deslocadas em faixas (máscaras retangulares) + ruído | Fusion "VHS" (versão paga) ou faixas com Crop deslocado + "Add Noise" |
+| `borrao_velocidade` | "Desfoque de movimento" forte no trecho | "Desfoque direcional" com quadro-chave | "Directional Blur" com quadro-chave |
+| `cartao` | fundo branco ("Tela" > cor) e o clipe com "Escala" e posição na caixa da receita | "Mate de cor" branco embaixo e o clipe com Escala/Posição | Generator "Solid Color" branco e o clipe com Zoom/Position |
+| texto atrás da pessoa (`atras`) | "Recorte inteligente" / "Remover fundo" num clipe duplicado por cima do texto | "Máscara de objeto" (versões novas) ou máscara à mão no clipe duplicado | página Color "Magic Mask" (versão paga) ou Fusion com máscara à mão |

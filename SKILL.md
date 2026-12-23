@@ -1,6 +1,6 @@
 ---
 name: recriar-video
-description: Recria um vídeo curto (Reels, TikTok, Shorts) a partir de uma referência. Analisa cortes, duração de cada plano, transições (fusão, cortina, deslizar, chicote, zoom, giro, desfoque, glitch, flash, fade), efeitos de edição (cor animada, preto e branco, zoom de edição, punch-in, tremida, quadro congelado, velocidade, barras, vinheta, grão, tela dividida), textos na tela (tempo, lugar, cor, tamanho, animação, palavra destacada, caixa atrás) e música; escreve a receita plano a plano; monta um rascunho com os clipes da própria pessoa; compara com a referência efeito por efeito e ajusta. Use quando a pessoa disser "recria esse vídeo", "faz igual a esse reels", "quero um vídeo igual a esse", "engenharia reversa desse vídeo", "como esse vídeo foi editado", "copia a edição desse vídeo", ou mandar o caminho de um vídeo pedindo para fazer igual.
+description: Recria um vídeo curto (Reels, TikTok, Shorts) a partir de uma referência. Analisa cortes, duração de cada plano, transições (fusão, cortina, deslizar, chicote, zoom, giro, desfoque, glitch, flash, fade), efeitos de edição (cor animada, preto e branco, negativo, filtro de uma ou duas cores, flash radial, glitch de fita, cartão com foto, zoom de edição, punch-in, tremida, quadro congelado, velocidade, barras, vinheta, grão, tela dividida), textos na tela (tempo, lugar, cor, tamanho, animação, palavra destacada, caixa atrás, fonte parecida, texto atrás da pessoa) e música; escreve a receita plano a plano; monta um rascunho com os clipes da própria pessoa; compara com a referência efeito por efeito e ajusta. Use quando a pessoa disser "recria esse vídeo", "faz igual a esse reels", "quero um vídeo igual a esse", "engenharia reversa desse vídeo", "como esse vídeo foi editado", "copia a edição desse vídeo", ou mandar o caminho de um vídeo pedindo para fazer igual.
 ---
 
 # Recriar vídeo
@@ -40,7 +40,8 @@ bash "${CLAUDE_SKILL_DIR}/scripts/analisar.sh" "<video>"
 ```
 
 Leva de 20 s a 2 min (a primeira vez baixa uns 210 MB de modelos de áudio). Cria `./recriar-video/<nome>/` na pasta
-atual e a última linha diz `PASTA=<caminho>`. Lá ficam `receita.md`, `receita.json`, `planos.jpg` (um quadro por
+atual e a última linha diz `PASTA=<caminho>`. No passo 4 ela compara a letra de cada texto com as fontes instaladas e as livres da skill
+(põe a mais parecida em `fonte`) e marca o texto que passa atrás da pessoa (`atras`). Lá ficam `receita.md`, `receita.json`, `planos.jpg` (um quadro por
 plano), `quadros/`, `textos.srt`, `meus-textos.json`, `rea/` (decomposição completa) e `efeitos/` (medição quadro a
 quadro: `efeitos.txt` e folhas `quadros-NN.jpg` com todos os quadros, numerados).
 Texto em outra escrita: `--ocr-lang zh` (chinês), `ja`, `ko`. O padrão `en` lê letras latinas (português sai sem acento).
@@ -67,16 +68,26 @@ bash "${CLAUDE_SKILL_DIR}/scripts/rea.sh" tiles "<video>" --start 8.0 --end 8.6 
 3. **Efeitos de cada plano** (lista `efeitos`). Para cada um com instante (`t`), olhe a tira em volta. Apague o que
    é do conteúdo e não de edição (barra preta que é cena escura, flash que é luz acendendo, grão de vídeo noturno).
    Ajuste parâmetros (`t`, `t_no_plano`, `dur`, `de`, `para`, `valor`). Acrescente o que faltou, com os campos de
-   `references/receita.md` (por exemplo `espelhado`, `velocidade`, `tela_dividida`, `zoom_edicao` que não foi medido).
+   `references/receita.md` (por exemplo `espelhado`, `velocidade`, `tela_dividida`, `zoom_edicao` que não foi medido,
+   `borrao_velocidade` num rastro forte que a análise não separa do borrão da câmera). Confira a `forma` do flash
+   (`radial` = riscos saindo do centro; `oval` = meio estourado e cantos escuros; sem forma = branco liso), as duas
+   cores do `tingido` (`sombra` e `luz`) e o `cartao` (fundo liso com a imagem numa caixa).
 4. **Movimento** (lista `movimento`): é da câmera, não de edição. Se você vê que é zoom ou tremida feitos na
    edição (escala crescendo sem a perspectiva mudar, tremida forte de poucos quadros), mova para `efeitos` como
    `zoom_edicao` ou `tremida_edicao`.
 5. **Textos.** Confira cada um contra os quadros: corrija `texto` e `linhas`, `inicio`/`fim`; `usar: false` em texto
    do cenário (placa, tela, roupa) e `usar: true` em texto de edição. Confira a cor, a animação (`entrada`, `saida`,
    `entrada_direcao`), a palavra destacada (`destaques`), a caixa atrás (`fundo`: a análise às vezes vê caixa onde
-   não tem) e a sombra (`sombra`). Fonte diferente (serifa, manuscrita, condensada): ponha em `fonte` o caminho da
-   fonte mais parecida que existe no computador (no Mac, `/System/Library/Fonts/Supplemental/`).
+   não tem), o contorno (`contorno`: apague se a referência não tem) e a sombra (`sombra`). A `fonte` já vem com a
+   mais parecida entre as instaladas e as livres da skill (`fonte_nome`, `fonte_nota`, `fonte_variacao` = peso dentro de uma fonte variável), mas ela erra quando o recorte da letra pega a palavra
+   vizinha ou o fundo: compare sempre na tira (serifa x sem serifa, itálico, condensada) e, se o estilo estiver errado,
+   troque por uma de `fontes_parecidas` ou por outra do computador; `fonte_livre` é a gratuita parecida para sugerir.
+   `atras: true` = o texto passa atrás da pessoa (a montagem recorta a pessoa do clipe); título cortado pela pessoa
+   vem juntado, mas as letras escondidas não foram lidas: corrija o `texto`.
    Legenda rápida em fonte grossa ou condensada o leitor perde muito: confira palavra por palavra na tira.
+   Palavra de outro estilo dentro da mesma linha (outra cor, outra família, manuscrita, maior) vira texto próprio, com a
+   caixa dela: o leitor não lê letra manuscrita ("that" pequeno e branco, "Dream?" vermelho manuscrito = 2 textos).
+   Bloco de palavras empilhadas (cartão, lista): `alinhamento: "esquerda"` e `tamanho: "altura"` em todas.
    Legenda que faltou: copie uma entrada parecida, mude `n`, `texto`, `linhas`, tempos e posição.
 6. Preencha `descricao` de cada plano ("close no rosto", "rua à noite").
 
@@ -104,7 +115,9 @@ mensagem só:
 ```
 
 Grava `<PASTA>/montagem/rascunho.mp4` e `montagem.json` (clipe de cada plano, transições e efeitos feitos e não
-feitos). Para casar clipe com plano pelo conteúdo, olhe um quadro de cada clipe e escreva um `mapa.json`
+feitos). Antes de montar ela confere os clipes (`clipes.py`): texto já gravado na imagem (legenda, placa de hora, nome de
+app) e troca brusca de imagem; pula esses trechos quando dá e avisa quando não dá. Para conferir sozinho:
+`~/.recriar-video/venv/bin/python "${CLAUDE_SKILL_DIR}/scripts/clipes.py" "<pasta dos clipes>"`. Para casar clipe com plano pelo conteúdo, olhe um quadro de cada clipe e escreva um `mapa.json`
 (`{"3": {"clipe": "praia.mp4", "inicio": 4.0}}`) e passe `--mapa`. Outras opções: `--sem-textos`, `--sem-efeitos`,
 `--sem-transicoes`, `--fonte`, `--movimento` (imita também o zoom e a tremida da CÂMERA da referência; padrão: não).
 
@@ -148,7 +161,8 @@ como legenda nos três.
 - Não cole `breakdown.json` na conversa. Para detalhe da decomposição, leia `rea/VIDEO.md` e os arquivos que ele lista.
 - Movimento da câmera da referência não se imita por padrão (vem do clipe da pessoa); zoom e tremida feitos na
   edição, sim.
-- Diga a verdade sobre o limite: efeito que depende de recortar a pessoa do fundo (texto atrás da pessoa, silhueta
-  colorida), sobrepor dois vídeos com máscara, rastrear objeto ou gerar imagem não sai automático; diga e dê o passo a passo.
+- Diga a verdade sobre o limite: silhueta colorida, fundo trocado, dois vídeos sobrepostos com máscara, rastrear objeto,
+  morph, 3D ou gerar imagem não sai automático; diga e dê o passo a passo. Texto atrás da pessoa sai, mas o recorte é
+  de um modelo leve: em cabelo solto e mão mexendo a borda pode tremer; mostre na folha.
 - Lembre uma vez que a referência é inspiração: a música e os trechos dela são só guia.
 - Algo deu errado: `references/problemas.md`.

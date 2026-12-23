@@ -88,6 +88,33 @@ def lista_clipes(entradas):
     return out
 
 
+def luz_do_clipe(arq, t):
+    """luz média e contraste (0 a 255) de um quadro do clipe em t: decide a força do negativo."""
+    try:
+        o = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(arq), "-frames:v", "1",
+                            "-vf", "scale=48:-2,format=gray", "-f", "rawvideo", "-"], capture_output=True, timeout=60).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None, None
+    if not o:
+        return None, None
+    v = list(o)
+    m = sum(v) / len(v)
+    return m, (sum((x - m) ** 2 for x in v) / len(v)) ** 0.5
+
+
+def sat_do_negativo(arq, t, extra=None):
+    """saturação média (0 a 1, como o OpenCV mede) do quadro do clipe em t depois de invertido (e do filtro extra)."""
+    try:
+        o = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(arq), "-frames:v", "1",
+                            "-vf", "scale=48:-2,negate," + (extra + "," if extra else "") + "format=rgb24", "-f", "rawvideo", "-"], capture_output=True, timeout=60).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if not o:
+        return None
+    px = [o[k:k + 3] for k in range(0, len(o) - 2, 3)]
+    return sum((max(c) - min(c)) / max(1, max(c)) for c in px) / len(px)
+
+
 def duracao(arq):
     if arq.suffix.lower() in IMAGEM_EXT:
         return float("inf")
@@ -119,9 +146,19 @@ def acha_fonte(negrito, escolhida=None):
 
 def carrega_fonte(caminho, tamanho):
     if caminho:
+        idx, var = 0, None
+        m = re.fullmatch(r"(.+?)@([^@/]+)", str(caminho))
+        if m:   # peso dentro de uma fonte variável (ex.: o Bold da Quicksand)
+            caminho, var = m.group(1), m.group(2)
+        m = re.fullmatch(r"(.+)#(\d+)", str(caminho))
+        if m:   # estilo dentro de um .ttc (ex.: o itálico da Helvetica)
+            caminho, idx = m.group(1), int(m.group(2))
         try:
-            return ImageFont.truetype(caminho, tamanho)
-        except OSError:
+            fnt = ImageFont.truetype(caminho, tamanho, index=idx)
+            if var:
+                fnt.set_variation_by_name(var)
+            return fnt
+        except (OSError, ValueError):
             pass
     try:
         return ImageFont.load_default(size=tamanho)
@@ -158,11 +195,16 @@ def tamanho_fonte(caminho, t, W, H):
     f100 = carrega_fonte(caminho, 100)
     linhas = [ln for ln in (t.get("linhas") or [t["texto"]]) if ln.strip()] or ["Ag"]
     h100 = max(max(1, f100.getbbox(ln)[3] - f100.getbbox(ln)[1]) for ln in linhas)
-    w100 = max(max(1.0, f100.getlength(ln)) for ln in linhas)
+    w100 = max(max(1.0, f100.getlength(ln) + float(t.get("espaco") or 0) * 100 * max(0, len(ln) - 1)) for ln in linhas)
     # a caixa do leitor de texto tem folga: a letra ocupa ~70% da altura dela (medido em reels com legenda)
     s_h = 100 * (float(t["altura_linha"]) * H * 0.7) / h100
     larg = float((t.get("caixa") or {}).get("largura") or 0) * W
     letras = sum(ch.isalnum() for ch in "".join(linhas))
+    if t.get("tamanho") == "altura":
+        # bloco de palavras com a mesma letra (cartão, lista): todas no mesmo tamanho, pela altura da linha medida com
+        # a altura cheia da fonte ("Hg"), não da palavra ("work" não tem perna nem haste e sairia maior)
+        hg = max(1, f100.getbbox("Hg")[3] - f100.getbbox("Hg")[1])
+        return max(10, int(round(100 * (float(t["altura_linha"]) * H * 0.7) / hg)))
     if larg > 0 and letras >= 4 and float(t.get("confianca") or 0) >= 0.8:
         s = 100 * larg * 0.97 / w100
         s = min(max(s, 0.8 * s_h), 1.2 * s_h)
@@ -208,7 +250,9 @@ def _render_texto(t, linhas, tam, fnt, W, letras=None):
     padx, pady = (round(tam * 0.45), round(tam * 0.22)) if fundo else (0, 0)
     som = max(2, round(tam * 0.07)) if sombra else 0
     passo = round(tam * 1.22)
-    larguras = [fnt.getlength(ln) for ln in linhas]
+    trk = float(t.get("espaco") or 0) * tam   # espaço entre letras medido na referência (negativo = letras juntas)
+    comp = lambda s_: fnt.getlength(s_) + trk * max(0, len(s_) - 1) if trk else fnt.getlength(s_)  # noqa: E731
+    larguras = [comp(ln) for ln in linhas]
     w = int(max(larguras) + 2 * esp + 8 + 2 * padx + 3 * som)
     h = int(passo * (len(linhas) - 1) + tam * 1.25 + 2 * esp + 8 + 2 * pady + 3 * som)
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -226,9 +270,16 @@ def _render_texto(t, linhas, tam, fnt, W, letras=None):
             resta -= len(pedaco)
             c = destaque.get(_chave_palavra(pedaco), cor)
             if mostra.strip():
-                d.text((x, y), mostra, font=fnt, fill=c + (255,), stroke_width=esp,
-                       stroke_fill=(contorno + (255,)) if contorno else None)
-            x += fnt.getlength(pedaco)
+                if trk:
+                    xc = x
+                    for ch in mostra:
+                        d.text((xc, y), ch, font=fnt, fill=c + (255,), stroke_width=esp,
+                               stroke_fill=(contorno + (255,)) if contorno else None)
+                        xc += fnt.getlength(ch) + trk
+                else:
+                    d.text((x, y), mostra, font=fnt, fill=c + (255,), stroke_width=esp,
+                           stroke_fill=(contorno + (255,)) if contorno else None)
+            x += comp(pedaco) + (trk if trk else 0)
     if sombra:
         sc = cor_rgb(sombra, (0, 0, 0)) if isinstance(sombra, str) else (0, 0, 0)
         a = camada.getchannel("A").point(lambda v: int(v * 0.65))
@@ -259,6 +310,8 @@ def img_texto(t, texto, W, H, caminho_fonte, letras=None):
         img = img.rotate(-float(t["inclinacao"]), expand=True, resample=Image.BICUBIC)
     cx = float(t["centro"]["x"]) * W
     cy = float(t["centro"]["y"]) * H
+    if t.get("alinhamento") == "esquerda" and t.get("caixa"):
+        cx = float(t["caixa"]["x"]) * W + img.width / 2   # coluna alinhada à esquerda (a palavra começa no x da caixa)
     return img, (cx, cy)
 
 
@@ -268,7 +321,7 @@ DESLIZE = {"de_baixo": (0, 1), "de_cima": (0, -1), "da_esquerda": (-1, 0), "da_d
 SAI_PARA = {"para_cima": (0, -1), "para_baixo": (0, 1), "para_esquerda": (-1, 0), "para_direita": (1, 0)}
 
 
-def trilha_de_textos(textos, total, fps, W, H, fonte_escolhida, tmp):
+def trilha_de_textos(textos, total, fps, W, H, fonte_escolhida, tmp, neg=frozenset(), prefixo="trilha", cartao=None):
     """desenha todos os textos numa trilha só: uma imagem transparente do tamanho do vídeo para cada momento em que o
     que está na tela muda (animação vira um estado por quadro), e uma lista de concat do ffmpeg com a duração de cada.
     Um overlay só no final: muitos overlays separados travam o ffmpeg."""
@@ -280,6 +333,10 @@ def trilha_de_textos(textos, total, fps, W, H, fonte_escolhida, tmp):
         # legenda de reel quase sempre é negrito ou seminegrito; fonte fina só quando o traço medido é bem fino
         caminho_f = t.get("fonte") if t.get("fonte") and Path(str(t["fonte"])).exists() else \
             acha_fonte(t.get("peso") is None or t["peso"] >= 0.07, fonte_escolhida)
+        if caminho_f == t.get("fonte") and t.get("fonte_indice"):
+            caminho_f = f"{caminho_f}#{int(t['fonte_indice'])}"
+        if t.get("fonte") and str(caminho_f).startswith(str(t["fonte"])) and t.get("fonte_variacao"):
+            caminho_f = f"{caminho_f}@{t['fonte_variacao']}"
         texto = t.get("texto_novo", t["texto"])
         entrada = t.get("entrada") or "cut"
         partes = [(texto, t0, t1, None)]
@@ -304,7 +361,12 @@ def trilha_de_textos(textos, total, fps, W, H, fonte_escolhida, tmp):
                           "d_in": float(t.get("entrada_dur") or 0.18) if entrada in ENTRADAS_ANIMADAS else 0.18,
                           "d_out": float(t.get("saida_dur") or 0.25),
                           "dir_in": DESLIZE.get(t.get("entrada_direcao") or "de_baixo", (0, 1)),
-                          "dir_out": SAI_PARA.get(t.get("saida_direcao") or "para_cima", (0, -1))})
+                          "dir_out": SAI_PARA.get(t.get("saida_direcao") or "para_cima", (0, -1)),
+                          # texto claro some quase todo no quadro em negativo (na referência o negativo pega o texto
+                          # junto e o branco vira fundo); texto de cor continua
+                          "obedece_neg": luz(clareia(cor_rgb(t.get("cor")))) > 170 and not t.get("ignora_negativo"),
+                          # palavra do cartão anda junto com a caixa da foto, a "folga" medida à direita dela
+                          "segue": (cartao, cx - img.width / 2, cartao(a0)[1]) if cartao and t.get("no_cartao") else None})
     if not itens:
         return None, 0
     nq = int(round(total * fps))
@@ -321,7 +383,12 @@ def trilha_de_textos(textos, total, fps, W, H, fonte_escolhida, tmp):
             p_out = 1.0
             if it["saida"] in SAIDAS_ANIMADAS:
                 p_out = min(1.0, (it["a1"] - tt) / it["d_out"])
-            chave.append((it["id"], round(p_in, 3), round(p_out, 3)))
+            mov = (0, 0)
+            if it["segue"]:
+                fn_, x_esq, y0_ = it["segue"]
+                bx_, by_ = fn_(tt)
+                mov = (int(round(bx_ * W - x_esq)), int(round((by_ - y0_) * H)))
+            chave.append((it["id"], round(p_in, 3), round(p_out, 3), bool(it["obedece_neg"] and f in neg), mov))
         chave = tuple(chave)
         if not estados or estados[-1][0] != chave:
             estados.append((chave, f))
@@ -330,11 +397,13 @@ def trilha_de_textos(textos, total, fps, W, H, fonte_escolhida, tmp):
     for k, (chave, f0) in enumerate(estados):
         f1 = estados[k + 1][1] if k + 1 < len(estados) else nq
         tela = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        for iid, p_in, p_out in chave:
+        for iid, p_in, p_out, no_neg, mov in chave:
             it = por_id[iid]
             img = it["img"]
-            esc, dx, dy = 1.0, 0.0, 0.0
+            esc, dx, dy = 1.0, float(mov[0]), float(mov[1])
             alfa = min(p_in if it["entrada"] == "fade" else 1.0, p_out if it["saida"] == "fade_out" else 1.0)
+            if no_neg:
+                alfa = min(alfa, 0.15)
             if it["entrada"] == "piscar" and p_in < 1:
                 alfa = 1.0 if int(p_in * 6) % 2 == 0 else 0.0
             if it["saida"] == "piscar_out" and p_out < 1:
@@ -362,12 +431,12 @@ def trilha_de_textos(textos, total, fps, W, H, fonte_escolhida, tmp):
                 img = img.copy()
                 img.putalpha(a_)
             tela.alpha_composite(img, (int(round(it["cx"] - img.width / 2 + dx)), int(round(it["cy"] - img.height / 2 + dy))))
-        arq = tmp / f"trilha_{k:05d}.png"
+        arq = tmp / f"{prefixo}_{k:05d}.png"
         tela.save(arq, compress_level=1)
         linhas.append(f"file '{arq.as_posix()}'\nduration {(f1 - f0) / fps:.6f}\n")
     # o concat do ffmpeg ignora a duração do último arquivo se ele não se repetir no fim
-    linhas.append(f"file '{(tmp / f'trilha_{len(estados) - 1:05d}.png').as_posix()}'\n")
-    lista = tmp / "trilha.txt"
+    linhas.append(f"file '{(tmp / f'{prefixo}_{len(estados) - 1:05d}.png').as_posix()}'\n")
+    lista = tmp / f"{prefixo}.txt"
     lista.write_text("".join(linhas), encoding="utf-8")
     return lista, len(itens)
 
@@ -447,12 +516,14 @@ def filtros_do_plano(p, fps, W, H, pre, movimento, sem_efeitos, aplicados, pulad
         de, para = max(1.0, de * k_fixo), max(1.0, para * k_fixo)
         prog = _curva(f"clip((on/{fps:.5f}-{pre:.4f}-{t0:.4f})/{d:.4f},0,1)", curva)
         z = f"({de:.4f}+({para - de:.4f})*{prog})"
+        # o "centro" medido é o ponto que fica parado na tela enquanto a imagem cresce (não o meio do quadro novo)
         f.append(f"scale={W * 2}:{H * 2},zoompan=z='{z}':d=1:s={W}x{H}:fps={fps:.5f}"
-                 f":x='max(0,min(iw-iw/zoom,{cx:.4f}*iw-iw/zoom/2))':y='max(0,min(ih-ih/zoom,{cy:.4f}*ih-ih/zoom/2))'")
+                 f":x='max(0,min(iw-iw/zoom,{cx:.4f}*(iw-iw/zoom)))':y='max(0,min(ih-ih/zoom,{cy:.4f}*(ih-ih/zoom)))'")
     elif k_fixo > 1.0:
         sw, sh = int(math.ceil(W * k_fixo / 2) * 2), int(math.ceil(H * k_fixo / 2) * 2)
-        x = int(min(max(cx_f * sw - W / 2, 0), sw - W))
-        y = int(min(max(cy_f * sh - H / 2, 0), sh - H))
+        # ponto parado da ampliação (o "centro" medido no corte): fica no mesmo lugar da tela
+        x = int(min(max(cx_f * (sw - W), 0), sw - W))
+        y = int(min(max(cy_f * (sh - H), 0), sh - H))
         f.append(f"scale={sw}:{sh},crop={W}:{H}:{x}:{y}")
     if "espelhado" in tipos:
         f.append("hflip")
@@ -494,7 +565,28 @@ def filtros_do_plano(p, fps, W, H, pre, movimento, sem_efeitos, aplicados, pulad
                 f.append(f"hue=s='clip(1-({T}-{tl:.4f})/{d:.4f},0,1)'")
         elif tp == "negativo":
             d = max(1.0 / fps, float(e.get("dur") or 1.0 / fps))
-            f.append(f"negate=enable='between({T},{tl - 0.4 / fps:.4f},{tl + d - 0.6 / fps:.4f})'")
+            liga = f"between({T},{tl - 0.4 / fps:.4f},{tl + d - 0.6 / fps:.4f})"
+            s_neg = 0.0 if e.get("sem_cor") else e.get("saturacao")
+            # força pelo contraste do clipe: o negativo de um clipe claro sai escuro e pisca fraco. Puxa a luz do
+            # quadro invertido para a luz que o negativo tem na referência ("luz") e dá contraste
+            eq_neg = None
+            alvo, luz_clipe = e.get("luz"), p.get("_luz_clipe")
+            if alvo is not None and luz_clipe is not None:
+                br = max(-0.6, min(0.6, (float(alvo) - (255 - float(luz_clipe))) / 255))
+                ct = 1.5 if (p.get("_contraste_clipe") or 50) < 45 else 1.2
+                eq_neg = f"eq=brightness={br:.3f}:contrast={ct}"
+            if not e.get("sem_cor") and e.get("sat_quadro") is not None and p.get("_clipe_src"):
+                # a cor do quadro invertido igual à da referência (o negativo de pele vira ciano forte; a ref sai desbotada),
+                # medida no quadro do clipe que cai no negativo, já com a luz acertada (escurecer sobe a saturação)
+                cp_, ini_ = p["_clipe_src"]
+                sn_ = sat_do_negativo(cp_, ini_ + tl, eq_neg)
+                if sn_:
+                    s_neg = min(1.0, float(e["sat_quadro"]) / max(0.02, sn_))
+            f.append(f"negate=enable='{liga}'")
+            if eq_neg:
+                f.append(f"{eq_neg}:enable='{liga}'")
+            if s_neg is not None:
+                f.append(f"hue=s={float(s_neg):.2f}:enable='{liga}'")
         elif tp == "tingido":
             d = max(1.0 / fps, float(e.get("dur") or dur))
             # imagem em tons de uma cor só: a luz de cada ponto vira a cor do filtro (mais clara onde era claro)
@@ -507,7 +599,17 @@ def filtros_do_plano(p, fps, W, H, pre, movimento, sem_efeitos, aplicados, pulad
             fora_neg = "".join(f"*not(between({T},{float(x.get('t_no_plano', 0) or 0) - 0.4 / fps:.4f},"
                                f"{float(x.get('t_no_plano', 0) or 0) + float(x.get('dur') or 1 / fps) - 0.6 / fps:.4f}))"
                                for x in efs if x["tipo"] == "negativo")
-            f.append(f"colorchannelmixer={m}:enable='between({T},{tl - 0.4 / fps:.4f},{tl + d - 0.6 / fps:.4f}){fora_neg}'")
+            liga = f"between({T},{tl - 0.4 / fps:.4f},{tl + d - 0.6 / fps:.4f}){fora_neg}"
+            if e.get("sombra") and e.get("luz"):
+                # duas cores (duotone): a sombra vira uma cor e a luz outra, o meio é a mistura (mapa de gradiente)
+                # 3 pontos: sombra, a cor do filtro no meio (é ela que domina a imagem) e luz
+                s0, l0 = cor_rgb(e["sombra"], (60, 0, 0)), cor_rgb(e["luz"], (255, 220, 0))
+                m0 = cor_rgb(e.get("cor"), tuple((x + y) // 2 for x, y in zip(s0, l0)))
+                lut = ":".join(f"{k}='if(lt(val,128),{a_}+({m_ - a_})*val/128,{m_}+({b_ - m_})*(val-128)/127)'"
+                               for k, a_, m_, b_ in zip("rgb", s0, m0, l0))
+                f.append(f"hue=s=0:enable='{liga}',lutrgb={lut}:enable='{liga}'")
+            else:
+                f.append(f"colorchannelmixer={m}:enable='{liga}'")
         elif tp == "rampa_saturacao" and e.get("pontos") and len(e["pontos"]) >= 2:
             # a mesma curva de saturação da referência, ponto a ponto (interpolação linear entre os pontos)
             pts = [(float(x) + 0.0, max(0.0, min(2.0, float(y)))) for x, y in e["pontos"]]
@@ -535,6 +637,41 @@ def filtros_do_plano(p, fps, W, H, pre, movimento, sem_efeitos, aplicados, pulad
         elif tp == "rgb_split":
             s = max(2, round(W * 0.006))
             f.append(f"rgbashift=rh=-{s}:bh={s}")
+        elif tp == "borrao_velocidade":
+            d = max(1.0 / fps, float(e.get("dur") or 0.15))
+            liga = f"between({T},{tl - 0.5 / fps:.4f},{tl + d - 0.5 / fps:.4f})"
+            ang = int(e.get("valor") or 0)
+            # rastro: a imagem corre e borra forte (borrão direcional grande + giro leve), como câmera chicoteando
+            r = max(30, round(W / 9))
+            f.append(f"dblur=angle={ang}:radius={r}:enable='{liga}',dblur=angle={(ang + 35) % 180}:radius={r // 2}:enable='{liga}'")
+        elif tp == "glitch" and e.get("modo") == "fita":
+            d = max(1.0 / fps, float(e.get("dur") or 0.3))
+            liga = f"between({T},{tl - 0.5 / fps:.4f},{tl + d - 0.5 / fps:.4f})"
+            fx = round(W * 0.012)
+            # fita rasgando: a tela em 3 faixas que rolam na vertical; cada faixa pula de lado e de altura a cada
+            # quadro (pedaços da imagem fora do lugar), com uma faixa grossa de chiado colorido em cada emenda, canais
+            # de cor separados (a cor sangra) e contraste alto de fita gasta
+            yy = "mod(Y+N*H*0.137,H)"
+            fb = f"floor({yy}/(H/3))"
+            amp_ = min(0.5, max(0.08, float(e.get("amplitude") or 0.25)))
+            off = f"(W*{amp_:.3f}*2.0*sin({fb}*7.13+N*1.71))"   # pico 2x a amplitude medida (o meio dela fica perto)
+            voff = f"(H*0.18*sin({fb}*3.1+N*2.3))"   # a faixa mostra outro pedaço da imagem (pula de altura também)
+            pb_ = bool(e.get("sem_cor"))
+            # fita em preto e branco (r10): faixa de chiado mais larga (1/11 da altura) e estourada de branco
+            chiado = f"lt(mod({yy},H/3),H/{11 if pb_ else 20})"
+            # chiado em linhas: cada linha fina (1/160 da altura) e cada pedaço dela (1/45 da largura) com um valor
+            # sorteado por quadro, como a fita perdendo o sinal
+            sorteio = "floor(Y/(H/160))*131+floor(X/(W/45))"
+            ruido_ = "mod(abs(sin(({s_})*12.9898+N*7.13+{k_}*1.7)*43758.5453),1)"
+            # P&B: o mesmo sorteio nos 3 canais (chiado branco e preto, como na ref), mais branco que preto
+            valor_ = (lambda sem: f"255*gt({ruido_.format(s_=sorteio, k_=1)},0.3)") if pb_ else \
+                (lambda sem: f"255*{ruido_.format(s_=sorteio, k_=sem)}")
+            px = lambda c, dx, sem: (f"if({chiado},{valor_(sem)},"  # noqa: E731
+                                     f"{c}(mod(X+{off}+{dx}+W,W),clip(Y+{voff},0,H-1)))")
+            satf = "0" if e.get("sem_cor") else "0.6"   # fita em preto e branco: só o chiado guarda cor
+            f.append(f"eq=saturation={satf}:contrast={2.4 if pb_ else 1.35}:brightness={0.1 if pb_ else 0}:enable='{liga}',"
+                     f"format=gbrp,geq=r='{px('r', fx, 1)}':g='{px('g', 0, 2)}':b='{px('b', -fx, 3)}':enable='{liga}',"
+                     f"noise=alls=25:allf=t:enable='{liga}',format=yuv420p")
         elif tp == "glitch":
             s = max(4, round(W * 0.018))
             d = max(1.0 / fps, float(e.get("dur") or 0.15))
@@ -585,7 +722,39 @@ def filtros_do_plano(p, fps, W, H, pre, movimento, sem_efeitos, aplicados, pulad
         tp = e["tipo"]
         tl = float(e.get("t_no_plano", 0) or 0)
         cor = "white" if e.get("cor") == "branco" else "black"
-        if tp == "flash":
+        if tp == "flash" and e.get("forma") in ("radial", "oval"):
+            lq = max(1, int(e.get("largura_q") or 1))
+            liga = f"between({T},{tl - 0.5 / fps:.4f},{tl + (lq - 0.5) / fps:.4f})"
+            u = f"f{p['n']}_{len(f)}"
+            if e["forma"] == "radial":
+                # zoom radial: cópias cada vez mais ampliadas em volta do centro, misturadas (riscos saindo do meio),
+                # clareadas e sem cor, por cima do quadro só no instante do flash
+                # zoom radial contínuo em 2 etapas: 6 cópias de 1,0 a 1,25 (passo 5%) e depois 5 cópias da mistura em
+                # escala geométrica 1,25x (1 a 2,44): os riscos ficam contínuos do centro até a borda, sem anéis
+                a0, a1 = pre + tl - 0.5 / fps, pre + tl + (lq + 0.5) / fps
+                cam = [f"split=2[{u}o][{u}z];[{u}z]trim=start={max(0.0, a0):.4f}:end={a1:.4f}[{u}t]"]
+                ent = f"[{u}t]"
+                for etapa, ks in enumerate(((1.0, 1.05, 1.1, 1.15, 1.2, 1.25), (1.0, 1.25, 1.5625, 1.953, 2.441))):
+                    ramos = "".join(f"[{u}{etapa}z{k}]" for k in range(len(ks)))
+                    cam.append(f"{ent}split={len(ks)}{ramos}")
+                    for k, z in enumerate(ks):
+                        sw, sh = int(math.ceil(W * z / 2) * 2), int(math.ceil(H * z / 2) * 2)
+                        cam.append(f"[{u}{etapa}z{k}]scale={sw}:{sh},crop={W}:{H}[{u}{etapa}y{k}]")
+                    cam.append("".join(f"[{u}{etapa}y{k}]" for k in range(len(ks))) + f"mix=inputs={len(ks)}[{u}m{etapa}]")
+                    ent = f"[{u}m{etapa}]"
+                cam.append(f"{ent}hue=s=0,eq=brightness=0.22:contrast=1.15[{u}r];[{u}o][{u}r]overlay=eof_action=pass:enable='{liga}'")
+                f.append(";".join(cam))
+            else:
+                # oval: quadro claro com o miolo estourado e a borda caindo para cinza claro, nas luzes medidas na
+                # referência ("luz_miolo" e "luz_canto", 0 a 255); a elipse segue a proporção da tela
+                mi = float(e.get("luz_miolo") or 251)
+                ca = float(e.get("luz_canto") or 189)
+                y_mi, y_ca = 16 + mi * 219 / 255, 16 + ca * 219 / 255   # vídeo em faixa de TV (16 a 235)
+                r_ = "hypot((X-W/2)/(W/2),(Y-H/2)/(H/2))"
+                lum = f"{y_ca:.1f}+({y_mi - y_ca:.1f})*(1-clip(({r_}-0.45)/0.9,0,1))"
+                f.append(f"split=2[{u}o][{u}z];[{u}z]format=yuv420p,geq=lum='{lum}':cb=128:cr=128[{u}r];"
+                         f"[{u}o][{u}r]overlay=enable='{liga}'")
+        elif tp == "flash":
             # clarão com a largura medida (padrão 1 quadro), meia luz fraca nas bordas
             lq = max(1, int(e.get("largura_q") or 1))
             f.append(f"eq=brightness='if(between({T},{tl - 0.5 / fps:.4f},{tl + (lq - 0.5) / fps:.4f}),0.95,"
@@ -602,7 +771,8 @@ def filtros_do_plano(p, fps, W, H, pre, movimento, sem_efeitos, aplicados, pulad
 
     feitos = {"punch_in", "escala", "zoom_edicao", "espelhado", "tremida_edicao", "pb", "pb_para_cor", "cor_para_pb",
               "rampa_saturacao", "desfoque", "rgb_split", "glitch", "barras", "barras_animadas", "vinheta", "grao",
-              "flash", "fade_in", "fade_out", "tela_preta", "congelado", "velocidade", "tela_dividida", "negativo", "tingido"}
+              "flash", "fade_in", "fade_out", "tela_preta", "congelado", "velocidade", "tela_dividida", "negativo", "tingido",
+              "borrao_velocidade", "cartao", "silhueta", "fundo_liso"}
     for e in efs:
         if e["tipo"] not in feitos:
             pulados.append(f"plano {p['n']}: {e.get('txt') or e['tipo']}")
@@ -720,28 +890,23 @@ def grafo_transicao(tr, na, nb, W, H, fps, fps_r, xf):
     # esconde um corte: parte A com o efeito subindo, parte B com o efeito descendo, emendadas
     DA, DB = na / fps, nb / fps
     if tipo == "whip":
-        # chicote: a câmera "vira" rápido. Nos poucos quadros do borrão, a imagem (levemente ampliada, para sobrar
-        # borda) corre para o lado com borrão de movimento forte: o plano que sai acelerando, o que entra freando.
-        # Sem dar a volta na borda (não aparece cópia dobrada) e com a duração do borrão da referência.
+        # chicote: a câmera "vira" rápido. Nos poucos quadros do borrão a imagem desliza forte para o lado (sem
+        # ampliar: o tamanho fica o mesmo do plano), o plano que sai acelerando e o que entra freando, com borrão de
+        # movimento. A borda que fica descoberta repete a última coluna (vira rastro no borrão), sem dar a volta na tela
+        # (não aparece cópia dobrada). "right": a imagem corre para a direita
         dr = tr.get("direcao") or "right"
         horiz = dr in ("left", "right")
-        sinal = -1 if dr in ("right", "down") else 1     # "right": a imagem anda para a direita
-        k = 1.3
-        bw, bh = int(math.ceil(W * k / 2) * 2), int(math.ceil(H * k / 2) * 2)
-        mx, my = (bw - W) // 2, (bh - H) // 2
-        r = max(24, round((W if horiz else H) / 7))
+        sinal = 1 if dr in ("right", "down") else -1
+        r = max(24, round((W if horiz else H) / 10))
         ang = 0 if horiz else 90
-        big = f"scale={bw}:{bh}"
+        da = f"({sinal}*0.38*pow((N+1)/{max(1, na)},1.5))"
+        db = f"({-sinal}*0.38*pow(max(0,1-(N+1)/{max(1, nb)}),1.5))"
         if horiz:
-            xa = f"{mx}+{sinal}*{mx}*min(1,(n+1)/{max(1, na)})"
-            xb = f"{mx}-{sinal}*{mx}*max(0,1-(n+1)/{max(1, nb)})"
-            fa = f"{big},crop={W}:{H}:x='{xa}':y={my},dblur=angle={ang}:radius={r}"
-            fb = f"{big},crop={W}:{H}:x='{xb}':y={my},dblur=angle={ang}:radius={r}"
+            ex = lambda d: f"p(clip(X-{d}*W,0,W-1),Y)"  # noqa: E731
         else:
-            ya = f"{my}+{sinal}*{my}*min(1,(n+1)/{max(1, na)})"
-            yb = f"{my}-{sinal}*{my}*max(0,1-(n+1)/{max(1, nb)})"
-            fa = f"{big},crop={W}:{H}:x={mx}:y='{ya}',dblur=angle={ang}:radius={r}"
-            fb = f"{big},crop={W}:{H}:x={mx}:y='{yb}',dblur=angle={ang}:radius={r}"
+            ex = lambda d: f"p(X,clip(Y-{d}*H,0,H-1))"  # noqa: E731
+        fa = f"geq=lum='{ex(da)}':cb='{ex(da)}':cr='{ex(da)}',dblur=angle={ang}:radius={r}"
+        fb = f"geq=lum='{ex(db)}':cb='{ex(db)}':cr='{ex(db)}',dblur=angle={ang}:radius={r}"
     elif tipo == "flash":
         # flash: estouro branco em volta do corte com a largura medida na referência ("largura_q", em quadros);
         # metade no fim do plano que sai, metade no começo do que entra, e 1 quadro de meia luz em cada borda
@@ -810,6 +975,10 @@ def janelas(R, fps, sem_transicoes, relatorio, xf=None):
             # chicote: a janela é a largura do borrão ("largura_q", quadros), metade de cada lado do corte
             n_w = max(2, int(tr.get("largura_q") or max(2, z - a)))
             a, z = q0 - (n_w + 1) // 2, q0 + n_w // 2
+            if tr.get("quadros_antes") is not None:
+                # o borrão fica do lado medido (no r04 o chicote é todo no plano que entra); 1 quadro de cada lado no mínimo
+                qa_ = min(max(1, int(tr["quadros_antes"])), n_w - 1)
+                a, z = q0 - qa_, q0 + (n_w - qa_)
         if z - a < minimo:
             if tr["tipo"] == "flash":
                 continue   # flash de 1 ou 2 quadros: vira clarão no começo do plano
@@ -869,6 +1038,7 @@ def main():
     ap.add_argument("--musica-inicio", type=float, default=0.0)
     ap.add_argument("--movimento", action="store_true")
     ap.add_argument("--sem-efeitos", action="store_true")
+    ap.add_argument("--sem-conferir", action="store_true", help="não confere texto gravado e troca brusca nos clipes")
     ap.add_argument("--sem-transicoes", action="store_true")
     ap.add_argument("--fonte")
     ap.add_argument("-o", "--saida")
@@ -891,6 +1061,17 @@ def main():
 
     clipes = lista_clipes(a.clipes)
     duracoes = {c: duracao(c) for c in clipes}
+    # confere os clipes antes: texto já gravado na imagem, troca brusca de imagem (clipes.py; o resultado fica em cache)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import clipes as clipes_mod
+    conferidos = {}
+    if not a.sem_conferir:
+        try:
+            print("conferindo os clipes (texto já gravado, troca brusca de imagem)...")
+            conferidos = clipes_mod.confere_varios([c for c in clipes if c.suffix.lower() in VIDEO_EXT])
+        except Exception as exc:  # noqa: BLE001
+            print(f"aviso: não consegui conferir os clipes ({exc}); sigo sem pular trecho")
+            conferidos = {}
     mapa = json.loads(Path(a.mapa).read_text(encoding="utf-8")) if a.mapa else {}
     enc = codificador()
     # pedaços intermediários sem quadros B: assim a emenda (concat sem recodificar) não desloca nenhum quadro
@@ -951,6 +1132,10 @@ def main():
                         raise SystemExit(f"montar.py: o mapa pede {cp}, que não existe")
                     duracoes.setdefault(cp, duracao(cp))
                     ini = float(m.get("inicio", pre))
+                    inf_m = conferidos.get(str(cp))
+                    if inf_m and not clipes_mod.livre(inf_m, ini - pre, ini + consumo(partes) + pos):
+                        relatorio["avisos"].append(f"plano {p['n']}: o clipe do mapa ({cp.name}) tem texto gravado ou troca brusca "
+                                                   "nesse trecho; o texto da edição pode ficar por cima")
                 elif "punch_in" in tipos and ant_info and ant_info.get("arq"):
                     # punch-in: o mesmo take do plano anterior, continuando de onde parou, ampliado
                     cp = ant_info["arq"]
@@ -958,9 +1143,40 @@ def main():
                     if duracoes[cp] != float("inf") and ini + consumo(partes) + pos > duracoes[cp]:
                         ini = max(pre, duracoes[cp] - consumo(partes) - pos)
                 else:
-                    cp = clipes[k_clipe % len(clipes)]
-                    k_clipe += 1
-                    ini = max(usado.get(cp, 0.0), pre)
+                    # próximo clipe da fila, pulando o trecho com texto gravado ou troca brusca de imagem (clipes.py);
+                    # se nenhum clipe tem um trecho limpo do tamanho do plano, usa o da vez e avisa
+                    escolha = None
+                    for tentativa in range(len(clipes)):
+                        cp_ = clipes[(k_clipe + tentativa) % len(clipes)]
+                        ini_ = max(usado.get(cp_, 0.0), pre)
+                        if ini_ + consumo(partes) + pos > duracoes[cp_] and duracoes[cp_] != float("inf"):
+                            ini_ = min(pre, max(0.0, duracoes[cp_] - consumo(partes) - pos))
+                        inf_ = conferidos.get(str(cp_))
+                        # clipe com a mesma cara do plano anterior: o corte entre os dois some; tenta o próximo
+                        if tentativa < len(clipes) - 1 and ant_info and ant_info.get("arq") and ant_info["arq"] != cp_ \
+                                and clipes_mod.parecidos(inf_, conferidos.get(str(ant_info["arq"]))):
+                            continue
+                        if not inf_ or clipes_mod.livre(inf_, ini_ - pre, ini_ + consumo(partes) + pos):
+                            escolha = (tentativa, cp_, ini_)
+                            break
+                        # tenta outro ponto do mesmo clipe
+                        fim_c = duracoes[cp_] if duracoes[cp_] != float("inf") else ini_ + 30
+                        x = pre
+                        while x + consumo(partes) + pos <= fim_c:
+                            if clipes_mod.livre(inf_, x - pre, x + consumo(partes) + pos):
+                                escolha = (tentativa, cp_, x)
+                                break
+                            x += 0.25
+                        if escolha:
+                            break
+                    if escolha is None:
+                        cp_ = clipes[k_clipe % len(clipes)]
+                        escolha = (0, cp_, max(usado.get(cp_, 0.0), pre))
+                        if conferidos.get(str(cp_)):
+                            relatorio["avisos"].append(f"plano {p['n']}: nenhum clipe tem trecho limpo do tamanho do plano; "
+                                                       f"{cp_.name} entra com texto gravado ou troca brusca (veja clipes.py)")
+                    pulo, cp, ini = escolha
+                    k_clipe += 1 + pulo
                     if ini + consumo(partes) + pos > duracoes[cp] and duracoes[cp] != float("inf"):
                         ini = min(pre, max(0.0, duracoes[cp] - consumo(partes) - pos))
                 fim_src = ini + consumo(partes)
@@ -975,6 +1191,33 @@ def main():
                 else:
                     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{s0:.3f}", "-i", str(cp)]
                 base = f"scale={W}:{H}:force_original_aspect_ratio=increase:out_range=tv,crop={W}:{H},setsar=1"
+                if any(e["tipo"] == "negativo" and e.get("luz") is not None for e in efs) and not a.sem_efeitos:
+                    p["_luz_clipe"], p["_contraste_clipe"] = luz_do_clipe(cp, ini)
+                if any(e["tipo"] == "negativo" and e.get("sat_quadro") is not None for e in efs) and not a.sem_efeitos:
+                    p["_clipe_src"] = (cp, ini)   # para medir a cor do quadro invertido no instante de cada negativo
+                ca = next((e for e in efs if e["tipo"] == "cartao" and e.get("caixa")), None) if not a.sem_efeitos else None
+                if ca:
+                    # cartão: fundo liso com o clipe dentro da caixa medida (no lugar e no tamanho da referência)
+                    cx_ = ca["caixa"]
+                    bw_, bh_ = max(2, int(round(cx_["largura"] * W / 2) * 2)), max(2, int(round(cx_["altura"] * H / 2) * 2))
+                    bx_, by_ = int(round(cx_["x"] * W)), int(round(cx_["y"] * H))
+                    c_ = "0x%02x%02x%02x" % cor_rgb(ca.get("cor"), (255, 255, 255))
+                    base = (f"scale={bw_}:{bh_}:force_original_aspect_ratio=increase:out_range=tv,crop={bw_}:{bh_},"
+                            f"pad={W}:{H}:{bx_}:{by_}:color={c_},setsar=1")
+                    pts_ = sorted(ca.get("caixas") or [], key=lambda k_: k_["t"])
+                    if len(pts_) >= 2:
+                        # o cartão anda (câmera na mão): a caixa segue os pontos medidos, em linha reta entre eles
+                        def trilha_(chave, tam):
+                            ex = f"{pts_[-1][chave] * tam:.1f}"
+                            for k0, k1 in reversed(list(zip(pts_[:-1], pts_[1:]))):
+                                a0, a1 = k0["t"] - p["inicio"] + pre, k1["t"] - p["inicio"] + pre
+                                ex = (f"if(lt(t,{a1:.3f}),{k0[chave] * tam:.1f}+({(k1[chave] - k0[chave]) * tam:.1f})"
+                                      f"*clip((t-{a0:.3f})/{max(1e-3, a1 - a0):.3f},0,1),{ex})")
+                            return ex
+                        base = (f"scale={bw_}:{bh_}:force_original_aspect_ratio=increase:out_range=tv,crop={bw_}:{bh_},setsar=1[cc];"
+                                f"color=c={c_}:s={W}x{H}:r={fps_r}[bg];[bg][cc]overlay=x='{trilha_('x', W)}':y='{trilha_('y', H)}'"
+                                f":shortest=1,setsar=1")
+                    aplicados.append(f"plano {p['n']}: {ca.get('txt') or 'cartão'}")
                 td = next((e for e in efs if e["tipo"] == "tela_dividida"), None) if not a.sem_efeitos else None
                 outro = None
                 if td and len(clipes) > 1:
@@ -1012,6 +1255,8 @@ def main():
                     src += abs(f_) * d_out
                 if pos > 0:
                     itens.append((src, pos, 1.0))
+                # trecho de duração zero (o clipe começa no ponto exato, sem sobra antes) não entra no split
+                itens = [x for x in itens if x[1] > 1e-6]
                 grafo = [f"[0:v]{b1}" + (f",split={len(itens)}" + "".join(f"[s{k}]" for k in range(len(itens))) if len(itens) > 1 else "[s0]")]
                 rot = []
                 for k, (st, d_out, f_) in enumerate(itens):
@@ -1062,6 +1307,25 @@ def main():
             script.write_text(fc, encoding="utf-8")
             roda(cmd + ["-filter_complex_script", str(script), "-map", "[v]", "-an", "-frames:v", str(n_seg),
                         "-color_range", "tv"] + enc_meio + ["-r", fps_r, str(seg)])
+            camada = next((e for e in efs if e["tipo"] in ("silhueta", "fundo_liso")), None) if not a.sem_efeitos else None
+            if camada:
+                # silhueta: a pessoa vira uma cor chapada; fundo_liso: o fundo vira uma cor e a pessoa fica (recorte da
+                # pessoa do próprio clipe, o mesmo do texto atrás da pessoa)
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import recorte
+                masc = tmp / f"masc_{p['n']:03d}.mp4"
+                if recorte.disponivel() and recorte.mascara(seg, masc, [(0.0, 1e9)]):
+                    c_ = "0x%02x%02x%02x" % cor_rgb(camada.get("cor"), (255, 255, 255) if camada["tipo"] == "silhueta" else (0, 0, 0))
+                    inv = ",negate" if camada["tipo"] == "fundo_liso" else ""
+                    seg2 = tmp / f"seg_{p['n']:03d}_camada.mp4"
+                    roda(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(seg), "-i", str(masc), "-filter_complex",
+                          f"[1:v]format=gray{inv},scale={W}:{H}[m];color=c={c_}:s={W}x{H}:r={fps_r}[c];[c][m]alphamerge[cm];"
+                          f"[0:v][cm]overlay=shortest=1:format=auto,format=yuv420p[v]", "-map", "[v]", "-frames:v", str(n_seg),
+                          "-color_range", "tv"] + enc_meio + ["-r", fps_r, str(seg2)])
+                    seg = seg2
+                    relatorio["efeitos_aplicados"].append(f"plano {p['n']}: {camada.get('txt') or camada['tipo']}")
+                else:
+                    relatorio["efeitos_nao_feitos"].append(f"plano {p['n']}: {camada['tipo']} (falta o modelo de recorte)")
             segs.append((seg, q0 - pre_q, n_seg))
 
         # pedaços do vídeo final: corpo de cada plano e janela de cada transição
@@ -1138,18 +1402,62 @@ def main():
         grafo = []
         atual = "[0:v]"
         k_in = 1
-        trilha, n_itens = trilha_de_textos(textos, total, fps, W, H, a.fonte, tmp)
-        if trilha:
+        # quadros em negativo no vídeo final (o texto claro obedece ao negativo)
+        neg = set()
+        if not a.sem_efeitos:
+            for p in planos:
+                for e in p.get("efeitos", []):
+                    if e["tipo"] == "negativo" and e.get("t") is not None:
+                        q_ = int(round(float(e["t"]) * fps))
+                        neg |= set(range(q_, q_ + max(1, int(round(float(e.get("dur") or 1 / fps) * fps)))))
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import recorte
+            tem_recorte = recorte.disponivel()
+        except Exception:   # noqa: BLE001 (sem o modelo, o texto fica na frente)
+            tem_recorte = False
+        atras = [t for t in textos if t.get("atras")] if tem_recorte and not a.sem_efeitos else []
+        if any(t.get("atras") for t in textos) and not atras and not a.sem_efeitos:
+            relatorio["avisos"].append("texto atrás da pessoa: falta o modelo de recorte (rode o instalar.sh); o texto ficou na frente")
+        frente = [t for t in textos if t not in atras]
+
+        def trilha_em_video(lista_tx, prefixo):
+            from fontes import caixa_do_cartao   # a mesma conta da caixa andando que a comparação de fonte usa
+            tl, _ = trilha_de_textos(lista_tx, total, fps, W, H, a.fonte, tmp, frozenset(neg), prefixo,
+                                     None if a.sem_efeitos else caixa_do_cartao(planos))
+            if not tl:
+                return None
             # a lista de imagens vira um vídeo com transparência e quadros regulares; o overlay direto na lista de
             # imagens (tempo irregular) deixa de mostrar os textos depois de alguns segundos
-            trilha_mov = tmp / "trilha.mov"
-            roda(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(trilha),
-                  "-vf", f"fps={fps_r},format=rgba", "-c:v", "png", "-t", f"{total:.3f}", str(trilha_mov)])
-            entradas += ["-i", str(trilha_mov)]
-            grafo.append("[1:v]format=rgba[tx]")
-            grafo.append("[0:v][tx]overlay=x=0:y=0:eof_action=pass:format=auto[v1]")
+            mov = tmp / f"{prefixo}.mov"
+            roda(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(tl),
+                  "-vf", f"fps={fps_r},format=rgba", "-c:v", "png", "-t", f"{total:.3f}", str(mov)])
+            return mov
+
+        if atras:
+            tr_atras = trilha_em_video(atras, "trilha_atras")
+            masc = tmp / "pessoa.mp4"
+            jan_ = ",".join(f"{float(t['inicio']):.3f}-{float(t['fim']):.3f}" for t in atras)
+            if tr_atras and recorte.mascara(base_mp4, masc, recorte.janelas_de(jan_)):
+                # texto de trás, depois a pessoa recortada do próprio vídeo por cima dele
+                entradas += ["-i", str(tr_atras), "-i", str(masc)]
+                grafo.append("[0:v]split=2[b0][b1]")
+                grafo.append(f"[{k_in}:v]format=rgba[ta]")
+                grafo.append("[b0][ta]overlay=x=0:y=0:eof_action=pass:format=auto[va]")
+                grafo.append(f"[{k_in + 1}:v]format=gray,scale={W}:{H}[mk]")
+                grafo.append("[b1]format=rgba[bp];[bp][mk]alphamerge[pp]")
+                grafo.append("[va][pp]overlay=x=0:y=0:format=auto[vb]")
+                atual, k_in = "[vb]", k_in + 2
+                relatorio["efeitos_aplicados"].append(f"{len(atras)} texto(s) atrás da pessoa (recorte automático)")
+            else:
+                frente = textos
+        tr_frente = trilha_em_video(frente, "trilha")
+        if tr_frente:
+            entradas += ["-i", str(tr_frente)]
+            grafo.append(f"[{k_in}:v]format=rgba[tx]")
+            grafo.append(f"{atual}[tx]overlay=x=0:y=0:eof_action=pass:format=auto[v1]")
             atual = "[v1]"
-            k_in = 2
+            k_in += 1
 
         # áudio
         audio_in = k_in
@@ -1177,7 +1485,7 @@ def main():
         g_v = [g for g in grafo if "[aout]" not in g]
         script = tmp / "grafo.txt"
         script.write_text(";\n".join(g_v), encoding="utf-8")
-        n_v = 2 if trilha else 1
+        n_v = k_in
         roda(["ffmpeg", "-nostdin", "-v", "error", "-y"] + entradas[:2 * n_v] + ["-filter_complex_script", str(script), "-map", "[vout]",
              "-r", fps_r, "-pix_fmt", "yuv420p", "-color_range", "tv"] + enc + ["-t", f"{total:.3f}", "-an", str(so_video)])
         g_a = next(g for g in grafo if "[aout]" in g).replace(f"[{audio_in}:a]", "[1:a]")

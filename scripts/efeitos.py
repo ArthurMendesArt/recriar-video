@@ -109,15 +109,131 @@ def rgb_split(f):
 
 
 def barras(y):
+    """altura das faixas pretas (cinemascope) somadas, de 0 a 1. Faixa de edição é preta lisa, em cima E embaixo com
+    alturas parecidas, e termina numa borda reta (a imagem começa de uma vez). Céu escuro ou teto no topo do quadro
+    não tem par embaixo nem borda reta, então não conta."""
     h = y.shape[0]
     # preto = linha escura e lisa; correção de cor costuma levantar o preto, então < 20 com pouca variação
-    linhas = (y.mean(axis=1) < 20) & (y.std(axis=1) < 4)
-    top = int(np.argmax(~linhas)) if (~linhas).any() else h
-    bot = int(np.argmax(~linhas[::-1])) if (~linhas).any() else h
+    medias = y.mean(axis=1)
+    linhas = (medias < 20) & (y.std(axis=1) < 4)
+    if not (~linhas).any():
+        return 1.0
+    top = int(np.argmax(~linhas))
+    bot = int(np.argmax(~linhas[::-1]))
+    if min(top, bot) < 0.015 * h or abs(top - bot) > 0.35 * max(top, bot):
+        return 0.0
+    # borda reta: logo depois da faixa a imagem já tem luz (a média das 3 linhas seguintes sobe de uma vez)
+    dentro_t = float(medias[top: top + 3].mean())
+    dentro_b = float(medias[h - bot - 3: h - bot].mean())
+    fora_t, fora_b = float(medias[:top].mean()), float(medias[h - bot:].mean())
+    if dentro_t - fora_t < 12 or dentro_b - fora_b < 12:
+        return 0.0
     return round((top + bot) / h, 3)
 
 
-def mede(video, saida, cortes_s=None):
+_RAIO = {}
+
+
+def medidas_extras(f):
+    """borrão radial (zoom blur: o detalhe some na direção do centro e fica atravessado), rasgos de fita (linhas onde a
+    imagem pula de lado de uma vez) e a cor das sombras e das luzes (filtro de duas cores)."""
+    p = cv2.resize(f, (90, 160), interpolation=cv2.INTER_AREA)
+    g = np.float32(cv2.cvtColor(p, cv2.COLOR_BGR2GRAY))
+    if g.shape not in _RAIO:
+        yy, xx = np.mgrid[0:g.shape[0], 0:g.shape[1]].astype(np.float32)
+        dx, dy = xx - g.shape[1] / 2, yy - g.shape[0] / 2
+        n = np.hypot(dx, dy) + 1e-3
+        _RAIO[g.shape] = (dx / n, dy / n, n > 0.12 * g.shape[0])
+    ux, uy, longe = _RAIO[g.shape]
+    gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)
+    rad = np.abs(gx * ux + gy * uy)[longe].mean()
+    tan = np.abs(-gx * uy + gy * ux)[longe].mean()
+    # rasgo: linha que difere muito da de baixo E vira o desenho de lado (a média por coluna muda)
+    dl = np.abs(np.diff(g, axis=0)).mean(axis=1)
+    rasgos = int(np.sum(dl > max(25.0, 4 * float(np.median(dl)) + 1e-3)))
+    desloc = desloc_fita(f) if rasgos >= 12 else []
+    yv = g.ravel()
+    px = p.reshape(-1, 3).astype(np.float32)
+    lo, hi = np.percentile(yv, 20), np.percentile(yv, 90)
+    som = px[yv <= lo].mean(axis=0) if (yv <= lo).any() else px.mean(axis=0)
+    luz_ = px[yv >= hi].mean(axis=0) if (yv >= hi).any() else px.mean(axis=0)
+    hexa = lambda c: "#%02x%02x%02x" % (int(c[2]), int(c[1]), int(c[0]))  # noqa: E731
+    return {"radial": round(float(tan / max(rad, 1e-3)), 2), "rasgos": rasgos, "tons": [hexa(som), hexa(luz_)],
+            "desloc_fita": desloc}
+
+
+def desloc_fita(f):
+    """fita rasgada: quanto cada faixa pulou de lado (fração da largura). Em cada linha de quebra, compara o perfil da
+    faixa logo acima com o da faixa logo abaixo e acha o deslocamento que mais casa os dois."""
+    g = cv2.cvtColor(cv2.resize(f, (180, 320), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    dl = np.abs(np.diff(g, axis=0)).mean(axis=1)
+    out = []
+    for r in np.where(dl > max(25.0, 4 * float(np.median(dl))))[0][:12]:
+        if r < 8 or r > g.shape[0] - 9:
+            continue
+        a_ = g[r - 7:r - 2].mean(axis=0)
+        b_ = g[r + 3:r + 8].mean(axis=0)
+        a_, b_ = a_ - a_.mean(), b_ - b_.mean()
+        if a_.std() < 5 or b_.std() < 5:
+            continue
+        cs = [(float(np.dot(a_, np.roll(b_, s_)) / (np.linalg.norm(a_) * np.linalg.norm(b_) + 1e-6)), s_) for s_ in range(-80, 81)]
+        c_, s_ = max(cs)
+        if c_ > 0.5:
+            out.append(round(abs(s_) / 180, 3))
+    return out
+
+
+def tipo_tela(q):
+    """quadro de tela lisa (cor só, texto por cima vale): 'preto', 'branco', 'cor' ou None."""
+    if q.get("lisa", 0) < 0.9:
+        return None
+    h = q.get("cor_mediana", "#000000").lstrip("#")
+    r, g, b = (int(h[k:k + 2], 16) for k in (0, 2, 4))
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    if y < 25:
+        return "preto"
+    if y > 225 and max(r, g, b) - min(r, g, b) < 40:
+        return "branco"
+    if max(r, g, b) - min(r, g, b) > 80:
+        return "cor"
+    return None
+
+
+def cortes_de_tela(Q, planos):
+    """quadros de tela lisa (piscada preta, tela azul de VHS, tela preta com texto) que o detector de cortes juntou com
+    o plano vizinho viram plano próprio. Branco só conta colado numa tela preta ou de cor (o branco solto é flash).
+    A entrada tem que ser de uma vez (a luz pula): escurecer aos poucos é fade, não tela."""
+    tipos = [tipo_tela(q) for q in Q]
+    for i, t in enumerate(tipos):
+        if t == "branco":
+            viz = [tipos[j] for j in (i - 1, i + 1) if 0 <= j < len(tipos)]
+            if not any(v in ("preto", "cor") for v in viz):
+                tipos[i] = None
+    inicios = {a for a, _ in planos}
+    novos = set()
+    i = 0
+    while i < len(Q):
+        if tipos[i] is None:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(Q) and tipos[j + 1] == tipos[i]:
+            j += 1
+        a, b = i, j + 1
+        de_uma_vez = (a == 0 or abs(Q[a]["luma"] - Q[a - 1]["luma"]) > 20 or tipos[a - 1] is not None) and \
+                     (b >= len(Q) or abs(Q[b]["luma"] - Q[b - 1]["luma"]) > 20 or tipos[b] is not None)
+        # 1 ou 2 quadros pretos no fim ou no começo do vídeo são da exportação, não da edição
+        if (b >= len(Q) or a == 0) and b - a < 3:
+            de_uma_vez = False
+        if de_uma_vez:
+            for c in (a, b):
+                if 0 < c < len(Q) and not any(abs(c - x) <= 0 for x in inicios):
+                    novos.add(c)
+        i = j + 1
+    return sorted(novos)
+
+
+def mede(video, saida, cortes_s=None, dividir_telas=False):
     saida = Path(saida)
     saida.mkdir(parents=True, exist_ok=True)
     fps = fps_de(video)
@@ -144,6 +260,7 @@ def mede(video, saida, cortes_s=None):
         # tamanho fixo: o recorte da área de imagem pode mudar de altura entre quadros
         bordas = cv2.resize(cv2.Canny(y, 60, 140), (45, 80), interpolation=cv2.INTER_AREA)
         c = y[h // 3: 2 * h // 3, w // 3: 2 * w // 3].mean()
+        miolo = float(y[int(h * .35):int(h * .65), int(w * .3):int(w * .7)].mean())
         cantos = np.concatenate([y[:h // 6, :w // 6].ravel(), y[:h // 6, -w // 6:].ravel(),
                                  y[-h // 6:, :w // 6].ravel(), y[-h // 6:, -w // 6:].ravel()]).mean()
         yf = np.float32(y)
@@ -157,8 +274,15 @@ def mede(video, saida, cortes_s=None):
              "gx": round(float(np.abs(cv2.Sobel(yf, cv2.CV_32F, 1, 0)).mean()), 2),
              "gy": round(float(np.abs(cv2.Sobel(yf, cv2.CV_32F, 0, 1)).mean()), 2),
              "rgb_split": round(rgb_split(f), 2), "barras": br,
-             "vinheta": round(float(cantos / max(c, 1)), 3), "corte": 0.0, "mov": None, "fluxo": 0.0,
-             "dif": 0.0, "ruido": None, "inv": False, "tinta": None}
+             "vinheta": round(float(cantos / max(c, 1)), 3), "miolo": round(miolo, 1), "canto": round(float(cantos), 1),
+             "corte": 0.0, "mov": None, "fluxo": 0.0,
+             "dif": 0.0, "ruido": None, "ruido_claro": None, "inv": False, "tinta": None}
+        # tela lisa (preta, azul, branca...): fração do quadro com a mesma cor da mediana; texto por cima ocupa pouco
+        pq = cv2.resize(inteiro, (45, 80), interpolation=cv2.INTER_AREA).reshape(-1, 3).astype(np.int16)
+        med = np.median(pq, axis=0)
+        q["lisa"] = round(float((np.abs(pq - med).max(axis=1) < 16).mean()), 3)
+        q["cor_mediana"] = "#%02x%02x%02x" % (int(med[2]), int(med[1]), int(med[0]))
+        q.update(medidas_extras(inteiro))
         sat_m = hsv[..., 1] > 64
         if sat_m.mean() > 0.05:
             ang = np.deg2rad(hsv[..., 0][sat_m].astype(np.float32) * 2)
@@ -175,6 +299,10 @@ def mede(video, saida, cortes_s=None):
             parado = np.abs(liso - ant["liso"]) < 1.5
             if parado.mean() > 0.05:
                 q["ruido"] = round(float(np.abs(hp - ant["hp"])[parado].mean()), 3)
+            # grão de filme posto na edição aparece também nas partes claras; ruído de sensor fica nas escuras
+            claro = parado & (liso > 110)
+            if claro.mean() > 0.02:
+                q["ruido_claro"] = round(float(np.abs(hp - ant["hp"])[claro].mean()), 3)
         if ant is not None:
             hb = float(cv2.compareHist(ant["hist"], hist, cv2.HISTCMP_BHATTACHARYYA))
             eb = float(np.abs(np.float32(bordas) - np.float32(ant["bordas"])).mean() / 64)
@@ -195,13 +323,24 @@ def mede(video, saida, cortes_s=None):
         q["cena"] = round(cenas[q["q"]], 4) if q["q"] < len(cenas) else 0.0
     detectados = segmenta(Q, cenas)
     planos = planos_de_cortes(cortes_s, fps, len(Q)) if cortes_s is not None else detectados
+    extras = []
+    if dividir_telas:
+        extras = cortes_de_tela(Q, planos)
+        if extras:
+            todos = sorted({p[0] for p in planos[1:]} | set(extras))
+            planos = [(c0, c1) for c0, c1 in zip([0] + todos, todos + [len(Q)]) if c1 > c0]
     eventos = [eventos_do_plano(Q, p, fps, cinzas) for p in planos]
+    estilo_do_video(Q, planos, eventos)
     negativos(Q, planos, eventos, fps, cinzas)
     for k in range(1, len(planos)):
+        lado = lado_do_chicote(cinzas, planos[k][0])
+        if lado:
+            eventos[k]["lado_entrada"] = lado
         pi = punch_in(cinzas, planos[k][0], fps)
         if pi:
             eventos[k]["eventos"].insert(0, pi)
     res = {"video": str(video), "fps": fps, "quadros": len(Q), "cortes_forcados": cortes_s is not None,
+           "cortes_extras_s": [round(c / fps, 3) for c in extras],
            "cortes_detectados_s": [round(p[0] / fps, 3) for p in detectados[1:]],
            "planos": eventos, "por_quadro": Q}
     (saida / "efeitos.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
@@ -296,6 +435,21 @@ def eventos_do_plano(Q, p, fps, cinzas=None):
     preto = luma < 5
     if preto.all():
         return {**base, "eventos": [{"tipo": "tela_preta", "txt": "tela preta"}]}
+    ca = cartao(seg, cinzas[a:b] if cinzas else [])
+    if ca:
+        E.append(ca)
+    tts = [tipo_tela(q) for q in seg]
+    if not ca and all(tts) and len(set(tts)) == 1:
+        cor = seg[len(seg) // 2].get("cor_mediana", "#000000")
+        com_texto = float(np.median([q["lisa"] for q in seg])) < 0.985
+        nome = {"preto": "tela preta", "branco": "tela branca", "cor": f"tela de cor ({cor})"}[tts[0]]
+        e = {"tipo": "tela_preta", "txt": nome + (" com texto" if com_texto else "")}
+        if tts[0] != "preto":
+            e["cor"] = cor
+        ev = [e]
+        if tts[0] != "cor" and float(sat.max()) < 0.06:
+            ev.append({"tipo": "pb", "txt": "plano inteiro sem cor"})
+        return {**base, "eventos": ev}
     # P&B e transição de cor
     pb = sat < 0.09
     # P&B para cor só conta se a troca for grande (lado colorido > 0,15) e durar 4+ quadros de cada lado:
@@ -360,11 +514,35 @@ def eventos_do_plano(Q, p, fps, cinzas=None):
     # flash e fade
     if len(luma) > 2:
         d = np.diff(luma)
+        ult = -99
         for j in np.where(d > 35)[0]:
             if luma[j] < 8:
                 continue   # volta de um quadro preto: é piscada preta, não flash
+            # flash é pico: a luz sobe e volta (pelo menos metade da subida) em até 8 quadros. Luz que sobe e fica é
+            # troca de cena ou de exposição
+            pico = luma[j + 1]
+            depois = luma[j + 2: j + 10]
+            # degrau de luz numa imagem parada (foto ou quadro congelado que clareia de uma vez): o desenho não muda,
+            # só a luz; isso é flash de edição mesmo que a luz fique
+            difs = [q.get("dif", 9) for q in seg]
+            parado_antes = j >= 2 and max(difs[j - 1], difs[j]) < 1.0
+            parado_depois = j + 3 < len(seg) and max(difs[j + 2], difs[j + 3]) < 1.0
+            if parado_antes and parado_depois and j + 1 - ult >= int(0.3 * fps):
+                ult = j + 1
+                qx = a + int(j) + 1
+                E.append({"tipo": "flash", "q": qx, "t": round(qx / fps, 3),
+                          "txt": f"flash: a imagem parada clareia de uma vez (+{d[j]:.0f}) no quadro {qx} ({qx / fps:.2f} s)"})
+                continue
+            # flash colado no fim do plano (o corte vem logo depois do estouro) também vale
+            no_fim = len(luma) - (j + 1) <= 3
+            if (depois.size and float(depois.min()) > pico - 0.5 * d[j] and not no_fim) or j + 1 - ult < int(0.3 * fps):
+                continue
+            ult = j + 1
             qx = a + int(j) + 1
             E.append({"tipo": "flash", "q": qx, "t": round(qx / fps, 3), "txt": f"flash: luz +{d[j]:.0f} no quadro {qx} ({qx / fps:.2f} s)"})
+        # flash no 1º quadro do plano: o plano já entra estourado e a luz cai logo
+        if len(luma) > 6 and luma[0] > 150 and luma[0] - float(np.median(luma[2:8])) > 40 and luma[1] < luma[0]:
+            E.append({"tipo": "flash", "q": a, "t": round(a / fps, 3), "txt": f"flash: o plano entra estourado ({luma[0]:.0f}) no quadro {a}"})
         if luma[0] < 12 and luma.max() > 40:
             nq = int(np.argmax(luma > 0.8 * luma.max()))
             E.append({"tipo": "fade_in", "valor": nq, "txt": f"entra do preto em {nq} quadros"})
@@ -428,8 +606,11 @@ def eventos_do_plano(Q, p, fps, cinzas=None):
     # desfoque e velocidade
     if len(nit) > 4:
         med = np.median(nit)
-        baixos = np.where(nit < 0.35 * med)[0]
-        if baixos.size:
+        gxs = np.array([max(0.1, q.get("gx", 1)) for q in seg])
+        gys = np.array([max(0.1, q.get("gy", 1)) for q in seg])
+        fl_q = np.array([0.0] + [q["fluxo"] for q in seg[1:]])
+        baixos = np.where((nit < 0.35 * med) & (np.maximum(gxs / gys, gys / gxs) < 1.3) & (fl_q < 0.8) & (luma > 20))[0]
+        if baixos.size >= 3:
             qx = a + int(baixos[0])
             E.append({"tipo": "desfoque", "q": qx, "t": round(qx / fps, 3), "valor": int(baixos.size),
                       "txt": f"desfoque em {baixos.size} quadro(s), a partir do {qx} ({qx / fps:.2f} s)"})
@@ -464,9 +645,6 @@ def eventos_do_plano(Q, p, fps, cinzas=None):
                       "de": round(b0, 3), "para": round(b1, 3),
                       "txt": f"barras pretas {'entram' if b1 > b0 else 'saem'}: de {b0 * 100:.0f}% para {b1 * 100:.0f}% da altura "
                              f"em {max(1, j1 - j0) / fps:.2f} s"})
-    vin = np.array([q["vinheta"] for q in seg])
-    if vin.mean() < 0.55:
-        E.append({"tipo": "vinheta", "valor": round(float(vin.mean()), 2), "txt": f"cantos escuros (vinheta, {vin.mean():.2f})"})
     # trechos curtos em preto e branco dentro do plano (micro-planos P&B, P&B que pisca): sem cor nenhuma por 3+
     # quadros. Eles explicam melhor que "cor animada" ou "P&B para cor" medidos na borda do trecho
     if not any(e["tipo"] == "pb" for e in E):
@@ -490,14 +668,30 @@ def eventos_do_plano(Q, p, fps, cinzas=None):
         E.append(te)
     E += congelado_parcial(seg, a, fps)
     E += tingidos(seg, a, fps)
-    ruido = [q["ruido"] for q in seg if q.get("ruido") is not None]
-    if len(ruido) >= 4 and float(np.median(ruido)) > GRAO_MIN:
-        E.append({"tipo": "grao", "valor": round(float(np.median(ruido)), 2),
-                  "txt": f"grão de filme (ruído que muda a cada quadro: {np.median(ruido):.1f})"})
+    if not any(e["tipo"] == "tingido" for e in E):
+        E += visao_noturna(seg, a, fps)
+    E += glitch_de_fita(seg, a, fps)
+    # dentro da fita rasgando, o clarão faz parte do glitch
+    fitas = [(e["q"], e["q"] + int(round(e["dur"] * fps))) for e in E if e.get("modo") == "fita"]
+    E = [e for e in E if not (e["tipo"] == "flash" and any(x0 <= e["q"] <= x1 for x0, x1 in fitas))]
+    for e in E:
+        if e["tipo"] == "flash":
+            e.update(forma_do_flash(Q, e["q"]))
     td = tela_dividida(cinzas[a:b] if cinzas else [])
     if td:
         E.append(td)
     return {**base, "eventos": E}
+
+
+def _saturacao_neg(Q, a, b, i, j, neg):
+    """quanto de cor o quadro em negativo guarda, comparado com os quadros normais vizinhos do mesmo plano (o negativo
+    da referência costuma sair meio desbotado; a montagem repete a proporção)."""
+    viz = [Q[k]["sat"] for k in list(range(max(a, i - 3), i)) + list(range(j, min(b, j + 3))) if not neg[k]]
+    if not viz or float(np.mean(viz)) < 0.08:
+        return {}
+    s_abs = float(np.mean([Q[k]["sat"] for k in range(i, j)]))
+    r = s_abs / float(np.mean(viz))
+    return {"saturacao": round(min(1.0, max(0.0, r)), 2), "sat_quadro": round(s_abs, 3)} if r < 0.9 else {}
 
 
 def negativos(Q, planos, eventos, fps, cinzas):
@@ -526,6 +720,12 @@ def negativos(Q, planos, eventos, fps, cinzas):
             elif c < -0.45:
                 d_inv += 1
         neg[i] = d_inv > d_ok
+    # quadro colado num vizinho normal parecido com ele não é negativo: é a troca de cor ou o borrão de uma transição
+    # (r01 2,33 s: o filtro vermelho vira laranja e o quadro "parecia" o inverso de dois negativos de verdade ao lado)
+    def _parecido_normal(i, j):
+        return (0 <= j < n and not neg[j] and mini[i] is not None and mini[j] is not None
+                and mini[j].shape == mini[i].shape and float((mini[i] * mini[j]).mean()) > 0.6)
+    neg = np.array([bool(neg[i]) and not (_parecido_normal(i, i - 1) or _parecido_normal(i, i + 1)) for i in range(n)], bool)
     for (a, b), ev in zip(planos, eventos):
         runs = [(i, j) for i, j in _rajadas(neg[a:b]) if j - i <= max(2, int(0.5 * fps))]
         if not runs:
@@ -533,8 +733,26 @@ def negativos(Q, planos, eventos, fps, cinzas):
         qs = set()
         for i, j in runs[:10]:
             ev["eventos"].append({"tipo": "negativo", "q": a + i, "t": round((a + i) / fps, 3), "dur": round((j - i) / fps, 3),
+                                  "luz": round(float(np.mean([Q[k]["luma"] for k in range(a + i, a + j)])), 1),
+                                  # negativo sem cor (o quadro invertido sai cinza, como nos reels de "flash negativo")
+                                  **({"sem_cor": True} if float(np.mean([Q[k]["sat"] for k in range(a + i, a + j)])) < 0.06 else {}),
+                                  **_saturacao_neg(Q, a, b, a + i, a + j, neg),
                                   "txt": f"negativo (cores invertidas) em {(a + i) / fps:.2f} s por {j - i} quadro(s)"})
             qs |= set(range(a + i, a + j))
+        novos = []
+        for e in ev["eventos"]:
+            if e["tipo"] == "tingido":
+                q0, q1 = e["q"], e["q"] + int(round(e["dur"] * fps))
+                dentro = sorted(q for q in qs if q0 < q < q1)
+                if dentro:
+                    cortes_ = [q0] + dentro + [q1]
+                    for u, v in zip(cortes_[:-1], cortes_[1:]):
+                        u2 = u + 1 if u in qs else u
+                        if v - u2 >= 3:
+                            novos.append({**e, "q": u2, "t": round(u2 / fps, 3), "dur": round((v - u2) / fps, 3)})
+                    continue
+            novos.append(e)
+        ev["eventos"] = novos
         # o clarão e o desfoque medidos nos quadros em negativo eram o negativo; troca de cor só se cair dentro dele
         ev["eventos"] = [e for e in ev["eventos"] if not (e["tipo"] in ("flash", "desfoque") and e.get("q", -1) in qs | {max(qs) + 1})
                          and not (e["tipo"] in ("pb_para_cor", "cor_para_pb") and e.get("q", -1) in qs)]
@@ -558,7 +776,8 @@ def tingidos(seg, a, fps):
     """trechos com a imagem toda de uma cor só, forte (filtro de cor por cima: vermelho, amarelo...). Troca de cor
     no meio (vermelho para amarelo) vira dois trechos."""
     tt = [q.get("tinta") for q in seg]
-    marca = np.array([bool(x) and x[0] > 0.95 and x[2] > 0.6 for x in tt])
+    # quadro escuro não carrega filtro de cor (a cor medida é a da luz da tela, do poste...)
+    marca = np.array([bool(x) and x[0] > 0.85 and x[2] > 0.5 and q["luma"] > 35 for x, q in zip(tt, seg)])
     out = []
     if marca.sum() < 3:
         return out
@@ -574,16 +793,58 @@ def tingidos(seg, a, fps):
         # filtro de cor entra no meio do take; cena que já é de uma cor (céu, tela, luz de neon) começa no corte
         if j - i < 3 or i < 2:
             continue
+        # antes do trecho, no mesmo plano, a imagem aparece normal (sem a cor, sem negativo, com luz) por 2+ quadros
+        normais = sum(1 for k in range(0, i) if not marca[k] and seg[k]["luma"] > 20 and not seg[k].get("inv")
+                      and seg[k].get("sat", 0) > 0.06)
+        if normais < 2:
+            continue
         h = hue_medio([tt[k][1] for k in range(i, j) if tt[k]])
+        # antes do trecho (pulando até 3 quadros escuros ou em negativo) a imagem não tinha essa cor: sem cor dominante
+        # ou de outra cor. Cena que vai ficando colorida aos poucos (a câmera virando para a luz) não conta
+        k = i - 1
+        while k > 0 and i - k <= 3 and seg[k]["luma"] < 30:
+            k -= 1
+        x = tt[k] if k >= 0 else None
+        if x and x[0] > 0.6 and x[2] > 0.3 and abs((x[1] - h + 180) % 360 - 180) <= 40:
+            continue
+        if k >= 1 and tt[k - 1] and tt[k - 1][0] > 0.85 and tt[k - 1][2] > 0.5 and abs((tt[k - 1][1] - h + 180) % 360 - 180) <= 40:
+            continue
         r, g, b_ = colorsys.hsv_to_rgb(h / 360, 1, 1)
         cor = f"#{int(r * 255):02x}{int(g * 255):02x}{int(b_ * 255):02x}"
+        tons = [seg[k].get("tons") for k in range(i, j) if seg[k].get("tons")]
+        extra = {}
+        if tons:
+            med_hex = lambda hs: "#" + "".join("%02x" % int(np.median([int(x.lstrip("#")[c:c + 2], 16) for x in hs]))  # noqa: E731
+                                               for c in (0, 2, 4))
+            extra = {"sombra": med_hex([t_[0] for t_ in tons]), "luz": med_hex([t_[1] for t_ in tons])}
         out.append({"tipo": "tingido", "q": a + i, "t": round((a + i) / fps, 3), "dur": round((j - i) / fps, 3),
-                    "cor": cor, "valor": round(h, 1), "nome_cor": nome_cor(h),
+                    "cor": cor, "valor": round(h, 1), "nome_cor": nome_cor(h), **extra,
                     "txt": f"imagem tingida de {nome_cor(h)} ({cor}) de {(a + i) / fps:.2f} s por {(j - i) / fps:.2f} s"})
     return out[:4]
 
 
-GRAO_MIN = 2.2   # ruído temporal nas áreas paradas: vídeo de celular comprimido fica abaixo de ~1,5
+GRAO_CLARO_MIN = 1.2   # ruído temporal nas partes claras e paradas, mediana do vídeo: celular comprimido fica < 0,9
+VINHETA_MAX = 0.6      # cantos / centro abaixo disso = cantos escuros
+
+
+def estilo_do_video(Q, planos, eventos):
+    """grão e vinheta postos na edição valem para o vídeo todo (um "look"). Medidos plano a plano, confundem com o
+    ruído da câmera no escuro e com cena de cantos escuros; medidos no vídeo inteiro, só passa o que é constante."""
+    vivos = [k for k, ev in enumerate(eventos) if not any(e["tipo"] == "tela_preta" for e in ev["eventos"])]
+    if not vivos:
+        return
+    rc = [q["ruido_claro"] for q in Q if q.get("ruido_claro") is not None]
+    if len(rc) >= 8 and float(np.median(rc)) > GRAO_CLARO_MIN:
+        v = round(float(np.median([q["ruido"] for q in Q if q.get("ruido") is not None] or [0])), 2)
+        for k in vivos:
+            eventos[k]["eventos"].append({"tipo": "grao", "valor": v, "video_todo": True,
+                                          "txt": f"grão de filme no vídeo todo (ruído nas partes claras {np.median(rc):.2f})"})
+    vins = [float(np.mean([Q[i]["vinheta"] for i in range(planos[k][0], planos[k][1])])) for k in vivos]
+    if len(vins) >= 2 and np.mean(np.array(vins) < VINHETA_MAX) >= 0.7:
+        v = round(float(np.median(vins)), 2)
+        for k in vivos:
+            eventos[k]["eventos"].append({"tipo": "vinheta", "valor": v, "video_todo": True,
+                                          "txt": f"cantos escuros no vídeo todo (vinheta, {v:.2f})"})
 
 
 def _rajadas(mask, folga=0):
@@ -694,13 +955,13 @@ def tremida_edicao(seg, a, fps):
     perdidos = np.isnan(dx)
     dx, dy = np.nan_to_num(dx), np.nan_to_num(dy)
     hp = np.hypot(dx - np.convolve(dx, np.ones(5) / 5, "same"), dy - np.convolve(dy, np.ones(5) / 5, "same"))
-    forte = (hp > 2.5) | (perdidos & (np.array([q["fluxo"] for q in seg[1:]]) > 3))
+    forte = (hp > 5.0) | (perdidos & (np.array([q["fluxo"] for q in seg[1:]]) > 3))
     for i, j in _rajadas(forte, folga=1):
-        if j - i < 3:
+        if j - i < 4 or perdidos[i:j].mean() > 0.3:
             continue
         sx = np.sign(dx[i:j])
         trocas = int(np.sum(sx[1:] * sx[:-1] < 0))
-        if trocas < 2:
+        if trocas < 4:
             continue
         amp = float(np.nanmax(hp[i:j]))
         q0 = a + 1 + i
@@ -720,6 +981,15 @@ def congelado_parcial(seg, a, fps):
     # quadro repetido de verdade decodifica igual (diferença ~0); cena parada ainda tem ruído de compressão
     parado = dif < 0.35
     parado[0] = False
+    # congelado logo no começo do plano: entra parado e depois a imagem anda
+    k = 1
+    while k < len(dif) and parado[k]:
+        k += 1
+    # e depois anda de verdade (quadros seguidos mudando), não o vídeo de fita que repete quadro o tempo todo
+    if k >= 5 and k < len(dif) - 2 and int(np.sum(dif[k:k + 6] > 0.6)) >= 5:
+        out.append({"tipo": "congelado", "q": a, "t": round(a / fps, 3), "dur": round(k / fps, 3),
+                    "txt": f"o plano entra congelado por {k / fps:.2f} s e depois anda"})
+        parado[:k] = False
     for i, j in _rajadas(parado):
         if j - i < 4 or (i < 2 and j > len(dif) - 2):
             continue
@@ -728,6 +998,82 @@ def congelado_parcial(seg, a, fps):
             q0 = a + i - 1
             out.append({"tipo": "congelado", "q": q0, "t": round(q0 / fps, 3), "dur": round((j - i + 1) / fps, 3),
                         "txt": f"quadro congelado em {q0 / fps:.2f} s por {(j - i + 1) / fps:.2f} s"})
+    return out[:3]
+
+
+def forma_do_flash(Q, q):
+    """o clarão é branco liso, um zoom radial (riscos saindo do centro) ou oval (claro no meio, cantos escuros)."""
+    ks = [k for k in range(q, min(len(Q), q + 3)) if Q[k]["luma"] > 0.6 * Q[q]["luma"]] or [q]
+    rad = max(Q[k].get("radial", 1) for k in ks)
+    vin = min(Q[k]["vinheta"] for k in ks)
+    if rad > 1.8:
+        return {"forma": "radial"}
+    # oval: claro (luz > 170) com os cantos bem mais escuros que o meio (branco liso fica perto de 1)
+    if vin < 0.8 and max(Q[k]["luma"] for k in ks) > 170:
+        k = max(ks, key=lambda k_: Q[k_]["luma"])
+        return {"forma": "oval", "luz_miolo": Q[k].get("miolo"), "luz_canto": Q[k].get("canto")}
+    return {}
+
+
+def cartao(seg, cz):
+    """cartão de abertura: fundo liso claro com uma foto ou vídeo pequeno numa caixa (e texto do lado)."""
+    if len(seg) < 4 or not cz:
+        return None
+    claros = [q for q in seg if q.get("lisa", 0) >= 0.55 and tipo_tela({**q, "lisa": 1}) == "branco"]
+    if len(claros) < 0.8 * len(seg):
+        return None
+    g = cz[len(cz) // 2]
+    fundo = float(np.median(g))
+    m = (np.abs(np.float32(g) - fundo) > 30).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, _, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if n < 2:
+        return None
+    k = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    x, y, w, h, area = st[k]
+    H, W = g.shape
+    if area < 0.03 * H * W or area > 0.6 * H * W:
+        return None
+    cor = seg[len(seg) // 2].get("cor_mediana", "#ffffff")
+    return {"tipo": "cartao", "cor": cor,
+            "caixa": {"x": round(x / W, 3), "y": round(y / H, 3), "largura": round(w / W, 3), "altura": round(h / H, 3)},
+            "txt": f"cartão: fundo {cor} com a imagem numa caixa ({w / W * 100:.0f}% x {h / H * 100:.0f}% da tela)"}
+
+
+def visao_noturna(seg, a, fps):
+    """plano inteiro em verde quase sem cor (visão noturna de câmera antiga): matiz verde parada, concentrada, pouca
+    saturação. Verde de planta é mais amarelado e mais saturado."""
+    tt = [q.get("tinta") for q in seg]
+    if len(seg) < 6 or not all(tt):
+        return []
+    conc = float(np.median([t_[0] for t_ in tt]))
+    hue = float(np.median([t_[1] for t_ in tt]))
+    sat = float(np.median([q["sat"] for q in seg]))
+    if conc >= 0.95 and 105 <= hue <= 150 and sat < 0.3:
+        import colorsys
+        r_, g_, b_ = colorsys.hsv_to_rgb(hue / 360, 1, 1)
+        return [{"tipo": "tingido", "q": a, "t": round(a / fps, 3), "dur": round(len(seg) / fps, 3), "forca": 0.5,
+                 "cor": f"#{int(r_ * 255):02x}{int(g_ * 255):02x}{int(b_ * 255):02x}", "valor": round(hue, 1), "nome_cor": nome_cor(hue),
+                 "txt": f"visão noturna: plano inteiro verde e quase sem cor ({hue:.0f} graus)"}]
+    return []
+
+
+def glitch_de_fita(seg, a, fps):
+    """fita rasgando (VHS): faixas da imagem pulam de lado, com linhas de ruído entre elas, por vários quadros."""
+    # imagem comum tem até ~15 linhas de quebra forte (horizonte, borda de mesa); a fita rasgada passa de 16 em quase
+    # todos os quadros por vários quadros seguidos
+    ras = np.array([q.get("rasgos", 0) >= 16 for q in seg])
+    out = []
+    for i, j in _rajadas(ras, folga=2):
+        if j - i >= 4:
+            amps = [x for k in range(i, j) for x in seg[k].get("desloc_fita") or []]
+            sat_ = float(np.median([seg[k]["sat"] for k in range(i, j)]))
+            extra = {"amplitude": round(float(np.percentile(amps, 75)), 2) if len(amps) >= 3 else 0.25}
+            if sat_ < 0.25:
+                extra["sem_cor"] = True   # fita gasta em preto e branco (o chiado colorido não conta)
+            out.append({"tipo": "glitch", "modo": "fita", "q": a + i, "t": round((a + i) / fps, 3), "dur": round((j - i) / fps, 3),
+                        **extra,
+                        "txt": f"glitch de fita (faixas pulando de lado, linhas de ruído) de {(a + i) / fps:.2f} s por {(j - i) / fps:.2f} s"})
     return out[:3]
 
 
@@ -913,6 +1259,51 @@ def _estouro(Q, t, fps):
     return False
 
 
+def _perfil(g):
+    p = np.float32(cv2.resize(g, (180, 320), interpolation=cv2.INTER_AREA)).mean(axis=0)
+    return p - p.mean()
+
+
+def _desloc(a, b, maxs=60):
+    melhor = (0, -9.0)
+    for s_ in range(-maxs, maxs + 1):
+        x, y = (a[s_:], b[:len(b) - s_]) if s_ >= 0 else (a[:s_], b[-s_:])
+        if len(x) < 60 or x.std() < 1e-3 or y.std() < 1e-3:
+            continue
+        c = float(np.corrcoef(x, y)[0, 1])
+        if c > melhor[1]:
+            melhor = (s_, c)
+    return melhor
+
+
+def lado_do_chicote(C, q0):
+    """para que lado a imagem corre no chicote: compara o perfil das colunas (média de cada coluna) dos quadros
+    borrados antes do corte com o último quadro nítido do plano que sai. O borrão espalha o desenho, mas o perfil
+    desliza para o lado do movimento. Devolve "left", "right" ou None (sem como medir)."""
+    if q0 < 3 or q0 >= len(C):
+        return None
+    nit = [float(cv2.Laplacian(C[k], cv2.CV_64F).var()) for k in range(max(0, q0 - 12), q0)]
+    base = max(0, q0 - 12)
+    ref_n = float(np.median(nit[:max(1, len(nit) - 4)]))
+    k = q0 - 1
+    while k > base and nit[k - base] < 0.5 * ref_n:
+        k -= 1
+    if k >= q0 - 1 or C[k].shape != C[q0 - 1].shape:
+        return None
+    S = _perfil(C[k])
+    soma, sinais = 0.0, []
+    for j in range(k + 1, q0):
+        d, c = _desloc(S, _perfil(C[j]))
+        if c >= 0.7 and abs(d) >= 5:
+            soma += np.sign(d) * c
+            sinais.append(np.sign(d))
+    # só afirma o lado com 2 quadros ou mais concordando e nenhum contra (clipe liso, sem textura, não dá medida)
+    if len(sinais) < 2 or len(set(sinais)) > 1 or abs(soma) < 1.4:
+        return None
+    # deslocamento positivo: o desenho do quadro nítido aparece mais à esquerda no borrado (a imagem correu para a esquerda)
+    return "left" if soma > 0 else "right"
+
+
 def movimento_lateral(C, q0, fps):
     """chicote: em volta do corte q0, quantos quadros seguidos a imagem corre forte para o mesmo lado (correlação de
     fase entre vizinhos, ou o borrão direcional quando a imagem some no borrão). Devolve (lado, quadros)."""
@@ -943,6 +1334,12 @@ def movimento_lateral(C, q0, fps):
     if n_max < 2:
         return None, 0
     return ("right" if lado > 0 else "left") if lado else "borrão", n_max
+
+
+def _lado(M, t):
+    """lado do chicote medido no plano que começa em t (efeitos.json, "lado_entrada")."""
+    q0 = int(round(t * M["fps"]))
+    return next((p.get("lado_entrada") for p in M["planos"] if abs(p["de"] - q0) <= 1), None)
 
 
 def confere_transicoes(rj, ref, nossa, L, NQ=None, RQ=None, RC=None, NC=None, Rm=None, Nm=None):
@@ -1029,11 +1426,18 @@ def confere_transicoes(rj, ref, nossa, L, NQ=None, RQ=None, RC=None, NC=None, Rm
                 # borrão sem direção é desfoque do clipe, não chicote: o chicote borra no eixo do movimento
                 L.append(f"   FALTOU   {rot[3:]} ({info}: o borrão não tem a direção do chicote)")
                 falhas += 1
+            elif _lado(Rm, t) and _lado(Nm, t) and _lado(Rm, t) != _lado(Nm, t):
+                # o lado também: a imagem corre para a esquerda numa e para a direita na outra
+                L.append(f"   FALTOU   {rot[3:]} ({info}; a imagem corre para a {'esquerda' if _lado(Nm, t) == 'left' else 'direita'}"
+                         f" na recriação e para a {'esquerda' if _lado(Rm, t) == 'left' else 'direita'} na referência)")
+                falhas += 1
             elif abs(w_n - alvo_w) > 2:
                 L.append(f"   ABAIXO   {rot[3:]} ({info}; tolerância 2 quadros)")
                 falhas += 1
             else:
-                L.append(f"   PASSOU   {rot[3:]} ({info})")
+                lr_ = _lado(Rm, t)
+                L.append(f"   PASSOU   {rot[3:]} ({info}" + (f"; corre para a {'esquerda' if lr_ == 'left' else 'direita'} como na referência"
+                                                          if lr_ and _lado(Nm, t) == lr_ else "") + ")")
         elif n_ef and (n_ef["tipo"] == tr["tipo"] or (r_ef and n_ef["tipo"] == r_ef["tipo"])):
             d_n = float(n_ef["fim"]) - float(n_ef["inicio"])
             ok_dir = not (tr.get("direcao") and n_ef.get("direcao") and tr["direcao"] != n_ef["direcao"])
@@ -1057,7 +1461,7 @@ def confere_transicoes(rj, ref, nossa, L, NQ=None, RQ=None, RC=None, NC=None, Rm
 # tipos que o medidor sabe achar num vídeo (os outros só se conferem olhando)
 MEDIVEIS = {"pb", "pb_para_cor", "cor_para_pb", "rampa_saturacao", "flash", "fade_in", "fade_out", "tela_preta", "desfoque",
             "rgb_split", "glitch", "vinheta", "barras", "barras_animadas", "zoom_edicao", "punch_in", "tremida_edicao",
-            "congelado", "grao", "tela_dividida", "negativo", "tingido"}
+            "congelado", "grao", "tela_dividida", "negativo", "tingido", "cartao", "borrao_velocidade"}
 # efeito que aparece na recriação sem estar na receita e salta aos olhos (o resto costuma ser do clipe da pessoa)
 GRITANTES = {"pb", "pb_para_cor", "cor_para_pb", "flash", "negativo", "glitch", "tingido", "congelado", "tela_preta"}
 
@@ -1089,6 +1493,38 @@ def _tinta_janela(Q, t, dur, fps):
     return hue_medio(hs)
 
 
+def _iou(a, b):
+    ax1, ay1 = a["x"] + a["largura"], a["y"] + a["altura"]
+    bx1, by1 = b["x"] + b["largura"], b["y"] + b["altura"]
+    iw, ih = max(0.0, min(ax1, bx1) - max(a["x"], b["x"])), max(0.0, min(ay1, by1) - max(a["y"], b["y"]))
+    inter = iw * ih
+    uni = a["largura"] * a["altura"] + b["largura"] * b["altura"] - inter
+    return inter / uni if uni > 0 else 0.0
+
+
+def _tons_parecidos(Q, e, fps):
+    """cor da sombra e da luz da recriação no trecho do tingido parecidas com as pedidas (matiz até 35 graus, ou as
+    duas quase sem cor)."""
+    import colorsys
+    a, b = int(round(float(e["t"]) * fps)), int(round((float(e["t"]) + float(e.get("dur") or 0.2)) * fps))
+    tons = [q.get("tons") for q in Q[a:max(a + 1, b)] if q.get("tons")]
+    if not tons:
+        return False
+    def hsv(hx):
+        h = hx.lstrip("#")
+        return colorsys.rgb_to_hsv(*(int(h[k:k + 2], 16) / 255 for k in (0, 2, 4)))
+    for i, alvo in ((0, e["sombra"]), (1, e["luz"])):
+        hs = [hsv(t[i]) for t in tons]
+        h_m = hue_medio([x[0] * 360 for x in hs])
+        s_m = float(np.median([x[1] for x in hs]))
+        ha, sa, _ = hsv(alvo)
+        if sa < 0.2 and s_m < 0.25:
+            continue
+        if abs((h_m - ha * 360 + 180) % 360 - 180) > 35:
+            return False
+    return True
+
+
 DIRETOS = {"pb", "pb_para_cor", "cor_para_pb", "rampa_saturacao", "flash", "negativo", "congelado", "tingido", "tela_preta"}
 
 
@@ -1105,7 +1541,7 @@ def _plano_de(M, k):
     return 0, M["quadros"]
 
 
-def borrao_no_corte(M, t):
+def borrao_no_corte(M, t, lados=False):
     """largura do borrão de transição (chicote): a partir do corte, para cada lado, quantos quadros seguidos ficam com
     menos da metade da nitidez típica DO PRÓPRIO PLANO (mediana do plano longe do corte). Assim o borrão de câmera que
     o plano inteiro já tem não conta; só o que a transição acrescenta. Devolve (quadros, eixo do borrão)."""
@@ -1121,7 +1557,9 @@ def borrao_no_corte(M, t):
 
     def tipico(p, perto_fim):
         ks = list(range(p["de"], p["ate"]))
-        longe = [k for k in ks if (p["ate"] - k > 6 if perto_fim else k - p["de"] >= 6)]
+        # a régua é o próprio plano logo antes do borrão (6 a 14 quadros do corte): clipe que vai perdendo o foco aos
+        # poucos não conta como borrão de chicote
+        longe = [k for k in ks if (6 < p["ate"] - k <= 14 if perto_fim else 6 <= k - p["de"] < 14)]
         use = longe if len(longe) >= 3 else ks
         return (float(np.median([Q[k]["nitidez"] for k in use])) if use else 0.0,
                 float(np.median([an(k) for k in use])) if use else 1.0)
@@ -1130,23 +1568,39 @@ def borrao_no_corte(M, t):
         # menos da metade da nitidez do plano, ou detalhe sumindo num eixo bem mais que no resto do plano
         return Q[k]["nitidez"] < 0.5 * typ[0] or an(k) > max(1.6, 1.45 * typ[1])
 
-    largura, ks_b = 0, []
+    def razao_tipica(p, perto_fim):
+        ks = list(range(p["de"], p["ate"]))
+        longe = [k for k in ks if (p["ate"] - k > 6 if perto_fim else k - p["de"] >= 6)] or ks
+        return float(np.median([max(0.1, Q[k].get("gy", 1)) / max(0.1, Q[k].get("gx", 1)) for k in longe]))
+
+    largura, ks_b, rel = 0, [], []
     if ant:
         typ = tipico(ant, True)
+        rt = razao_tipica(ant, True)
         k = min(q0, ant["ate"]) - 1
         while k >= ant["de"] and borrado(k, typ) and q0 - k <= 15:
-            ks_b.append(k); k -= 1
+            ks_b.append(k); rel.append(max(0.1, Q[k].get("gy", 1)) / max(0.1, Q[k].get("gx", 1)) / rt); k -= 1
     if dep:
         typ = tipico(dep, False)
+        rt = razao_tipica(dep, False)
         k = max(q0, dep["de"])
         while k < dep["ate"] and borrado(k, typ) and k - q0 < 15:
-            ks_b.append(k); k += 1
+            ks_b.append(k); rel.append(max(0.1, Q[k].get("gy", 1)) / max(0.1, Q[k].get("gx", 1)) / rt); k += 1
     largura = len(ks_b)
+    q0_ = int(round(t * M["fps"]))
+    n_antes = sum(1 for k in ks_b if k < q0_)
     if not largura:
-        return 0, None
+        return (0, None, 0, 0) if lados else (0, None)
     gx = float(np.mean([Q[k].get("gx", 0) for k in ks_b]))
     gy = float(np.mean([Q[k].get("gy", 0) for k in ks_b]))
     eixo = "horizontal" if gy > 1.3 * gx else ("vertical" if gx > 1.3 * gy else "sem direção")
+    if eixo == "sem direção" and rel:
+        # clipe com pouca textura: o eixo aparece na MUDANÇA da proporção entre detalhe vertical e horizontal,
+        # comparada com o próprio plano longe do corte
+        r_ = float(np.median(rel))
+        eixo = "horizontal" if r_ > 1.3 else ("vertical" if r_ < 1 / 1.3 else "sem direção")
+    if lados:
+        return largura, eixo, n_antes, largura - n_antes
     return largura, eixo
 
 
@@ -1358,8 +1812,19 @@ def confere_cortes(rc, R, N, k, L, efeitos_t=(), pular=()):
             if not perto(t, rd):
                 L.append(f"   CONFERIR corte da receita em {t:.2f} s: o detector não vê corte aqui nem na referência (transição suave?)")
             else:
-                L.append(f"   FALTOU   corte da receita em {t:.2f} s não aparece na recriação (planos vizinhos parecidos demais?)")
-                falhas += 1
+                # o detector pode não ver corte entre 2 planos de mesma luz e mesmo enquadramento (a mesma pessoa
+                # falando): mede direto se a imagem troca de um quadro para o outro no corte
+                q_ = int(round(t * N["fps"]))
+                C_ = N.get("_cinzas") or []
+                troca = None
+                if 1 <= q_ < len(C_):
+                    troca = float((_mini(C_[q_ - 1]) * _mini(C_[q_])).mean())
+                if troca is not None and troca < 0.5:
+                    L.append(f"   PASSOU   corte da receita em {t:.2f} s (o detector não marcou, mas a imagem troca: semelhança "
+                             f"{troca:.2f} entre os quadros vizinhos)")
+                else:
+                    L.append(f"   FALTOU   corte da receita em {t:.2f} s não aparece na recriação (planos vizinhos parecidos demais?)")
+                    falhas += 1
     for t in nd:
         if not perto(t, rck) and not perto(t, rd):
             if perto(t, efeitos_t, 3.5 / N["fps"]):
@@ -1499,6 +1964,20 @@ def compara(ref, nossa, saida, receita=None, movimento_conta=False):
                     falhas += 1
                 RESULTADOS.append({"plano": n, "item": "efeito", "tipo": e["tipo"], "t": e.get("t"), "resultado": L[-1].split()[0]})
                 continue
+            if e["tipo"] == "punch_in" and NC is not None and pn["de"] > 0:
+                # punch-in medido direto: escala entre o último quadro do plano anterior e o primeiro deste (busca direta,
+                # funciona em clipe de pouco detalhe)
+                c_ = e.get("centro") or {}
+                a_, b_ = NC[pn["de"] - 1], NC[pn["de"]]
+                esc_ = escala_bruta(a_, b_, float(c_.get("x", 0.5)), float(c_.get("y", 0.5))) if a_.shape == b_.shape else None
+                alvo_ = float(e.get("valor") or 1.0)
+                if esc_ and (esc_ - 1) * (alvo_ - 1) > 0 and 0.6 <= abs(math.log(esc_)) / max(1e-3, abs(math.log(alvo_))) <= 1.6:
+                    L.append(f"   PASSOU   {e['txt']} | recriação: escala {esc_:.2f}x no corte (pedido {alvo_:.2f}x)")
+                else:
+                    L.append(f"   FALTOU   {e['txt']} | recriação: escala " + (f"{esc_:.2f}x" if esc_ else "não medível") + f" (pedido {alvo_:.2f}x)")
+                    falhas += 1
+                RESULTADOS.append({"plano": n, "item": "efeito", "tipo": e["tipo"], "t": e.get("t"), "resultado": L[-1].split()[0]})
+                continue
             if e["tipo"] in ("negativo", "flash", "pb", "congelado", "tingido") and "t" in e:
                 # a receita pode estar errada: o efeito pedido tem que existir na REFERÊNCIA nesse instante
                 ok_r = _existe_na_ref(e, R)
@@ -1509,6 +1988,20 @@ def compara(ref, nossa, saida, receita=None, movimento_conta=False):
                     continue
             if e["tipo"] in ("negativo", "flash", "pb") and "t" in e:
                 ok_, info_ = _confere_janela(e, R, N, NC)
+                if ok_ and e["tipo"] == "flash" and e.get("forma") in ("radial", "oval"):
+                    # a forma do clarão também conta: zoom radial (riscos saindo do centro) ou oval (cantos escuros)
+                    q_ = int(round(float(e["t"]) * N["fps"]))
+                    ks_ = range(max(0, q_ - 2), min(len(N["por_quadro"]), q_ + max(2, int(e.get("largura_q") or 1)) + 2))
+                    rad_ = max(N["por_quadro"][k].get("radial", 1) for k in ks_)
+                    vin_ = min(N["por_quadro"][k]["vinheta"] for k in ks_)
+                    # na recriação o clipe da pessoa tem menos contraste que o da referência: 1,5 já é risco radial
+                    # nítido (quadro comum fica entre 0,7 e 1,3)
+                    if e["forma"] == "radial" and rad_ < 1.5:
+                        ok_, info_ = False, f"{info_}, mas sem os riscos do zoom radial (medida {rad_:.1f}, pedido 1,5 ou mais)"
+                    elif e["forma"] == "oval" and vin_ >= 0.8:
+                        ok_, info_ = False, f"{info_}, mas sem a forma oval (cantos {vin_:.2f}, pedido abaixo de 0,8)"
+                    else:
+                        info_ += f", forma {e['forma']} ({'riscos ' + format(rad_, '.1f') if e['forma'] == 'radial' else 'cantos ' + format(vin_, '.2f')})"
                 if ok_ is None:
                     L.append(f"   CONFERIR {e['txt']} | {info_}")
                 elif ok_:
@@ -1531,6 +2024,36 @@ def compara(ref, nossa, saida, receita=None, movimento_conta=False):
                     falhas += 1
                 RESULTADOS.append({"plano": n, "item": "efeito", "tipo": e["tipo"], "t": e.get("t"), "resultado": L[-1].split()[0]})
                 continue
+            if e["tipo"] == "glitch" and e.get("modo") == "fita" and "t" in e:
+                a_ = int(round(float(e["t"]) * N["fps"]))
+                b_ = int(round((float(e["t"]) + float(e.get("dur") or 0.3)) * N["fps"]))
+                ras_ = [q.get("rasgos", 0) for q in N["por_quadro"][a_:max(a_ + 1, b_)]]
+                frac_ = sum(1 for x in ras_ if x >= 12) / max(1, len(ras_))
+                ok_ = frac_ >= 0.6
+                L.append(f"   {'PASSOU  ' if ok_ else 'FALTOU  '} {e['txt']} | recriação: faixas rasgadas em {frac_ * 100:.0f}% dos quadros do trecho")
+                falhas += 0 if ok_ else 1
+                RESULTADOS.append({"plano": n, "item": "efeito", "tipo": e["tipo"], "t": e.get("t"), "resultado": L[-1].split()[0]})
+                continue
+            if e["tipo"] == "cartao" and e.get("caixa"):
+                ca_ = next((x for x in pn["eventos"] if x["tipo"] == "cartao"), None)
+                iou_ = _iou(e["caixa"], ca_["caixa"]) if ca_ else 0.0
+                ok_ = iou_ >= 0.6
+                L.append(f"   {'PASSOU  ' if ok_ else 'FALTOU  '} {e['txt']} | recriação: "
+                         + (f"cartão com a imagem no mesmo lugar (sobreposição {iou_ * 100:.0f}%)" if ca_ else "sem cartão"))
+                falhas += 0 if ok_ else 1
+                RESULTADOS.append({"plano": n, "item": "efeito", "tipo": e["tipo"], "t": e.get("t"), "resultado": L[-1].split()[0]})
+                continue
+            if e["tipo"] == "borrao_velocidade" and "t" in e:
+                a_ = int(round(float(e["t"]) * N["fps"]))
+                b_ = int(round((float(e["t"]) + float(e.get("dur") or 0.15)) * N["fps"]))
+                dentro_ = [q["nitidez"] for q in N["por_quadro"][a_:max(a_ + 1, b_)]]
+                fora_ = [q["nitidez"] for k, q in enumerate(N["por_quadro"][pn["de"]:pn["ate"]], pn["de"]) if not a_ <= k < b_]
+                razao_ = float(np.median(dentro_)) / max(1e-3, float(np.median(fora_))) if dentro_ and fora_ else 1.0
+                ok_ = razao_ <= 0.5
+                L.append(f"   {'PASSOU  ' if ok_ else 'FALTOU  '} {e['txt']} | recriação: nitidez no trecho {razao_ * 100:.0f}% do resto do plano")
+                falhas += 0 if ok_ else 1
+                RESULTADOS.append({"plano": n, "item": "efeito", "tipo": e["tipo"], "t": e.get("t"), "resultado": L[-1].split()[0]})
+                continue
             if e["tipo"] == "tingido" and "t" in e:
                 hm = _tinta_janela(N["por_quadro"], float(e["t"]), float(e.get("dur") or 0.2), N["fps"])
                 alvo_h = float(e.get("valor") or 0)
@@ -1540,8 +2063,13 @@ def compara(ref, nossa, saida, receita=None, movimento_conta=False):
                 elif abs((hm - alvo_h + 180) % 360 - 180) > 25:
                     L.append(f"   ABAIXO   {e['txt']} | recriação: {nome_cor(hm)} ({hm:.0f} graus), pedido {nome_cor(alvo_h)} ({alvo_h:.0f} graus)")
                     falhas += 1
+                elif e.get("sombra") and e.get("luz") and not _tons_parecidos(N["por_quadro"], e, N["fps"]):
+                    L.append(f"   ABAIXO   {e['txt']} | recriação: {nome_cor(hm)}, mas a cor da sombra ou da luz não bate "
+                             f"(pedido sombra {e['sombra']} e luz {e['luz']})")
+                    falhas += 1
                 else:
-                    L.append(f"   PASSOU   {e['txt']} | recriação: tingida de {nome_cor(hm)} ({hm:.0f} graus)")
+                    L.append(f"   PASSOU   {e['txt']} | recriação: tingida de {nome_cor(hm)} ({hm:.0f} graus)"
+                             + (", sombra e luz como na referência" if e.get("sombra") else ""))
                 RESULTADOS.append({"plano": n, "item": "efeito", "tipo": e["tipo"], "t": e.get("t"), "resultado": L[-1].split()[0]})
                 continue
             o, fora = _par(e, pn["eventos"], usados, R["fps"])
@@ -1587,6 +2115,43 @@ def compara(ref, nossa, saida, receita=None, movimento_conta=False):
                 continue
             if e["tipo"] not in tr and e["tipo"] in GRITANTES and not (receita and _na_janela(e, rj, R["fps"])):
                 L.append(f"   SOBRA    {e['txt']} (a referência não tem)")
+    # texto atrás da pessoa: na recriação, onde a pessoa cobre a caixa do texto não pode aparecer letra
+    if receita:
+        atras_ = [t for t in rj.get("textos") or [] if t.get("atras") and t.get("usar", True)]
+        if atras_:
+            try:
+                import recorte
+                pode = recorte.disponivel()
+            except Exception:   # noqa: BLE001
+                pode = False
+            L.append("\nTexto atrás da pessoa:")
+            for t in atras_:
+                rot = f"texto {t['n']} '{t.get('texto_novo', t['texto'])[:30]}' atrás da pessoa"
+                if not pode:
+                    L.append(f"   CONFERIR {rot} (falta o modelo de recorte: olhar a folha de textos)")
+                    continue
+                vistos, atras_ok = 0, 0
+                for fr in (0.06, 0.18, 0.3, 0.42, 0.54, 0.66, 0.78, 0.9):
+                    img = recorte.quadro(nossa, t["inicio"] + (t["fim"] - t["inicio"]) * fr)
+                    if img is None:
+                        continue
+                    h_, w_ = img.shape[:2]
+                    x0, y0, x1, y1 = recorte._caixa_px(t["caixa"], w_, h_)
+                    cob = float((recorte.pessoa(img)[y0:y1, x0:x1] > 0.5).mean()) if x1 > x0 and y1 > y0 else 0.0
+                    if 0.1 <= cob <= 0.85:
+                        vistos += 1
+                        atras_ok += bool(recorte.atras(img, t["caixa"], t.get("cor")))
+                if not vistos:
+                    L.append(f"   CONFERIR {rot} (no seu clipe a pessoa não passa pela caixa do texto nesse trecho)")
+                # roupa clara ou fundo branco dentro da pessoa parecem letra para a medida: decide a maioria dos quadros
+                elif atras_ok >= 0.6 * vistos:
+                    L.append(f"   PASSOU   {rot} | recriação: a pessoa cobre as letras em {atras_ok} de {vistos} quadros medidos")
+                elif atras_ok > 0.4 * vistos:
+                    L.append(f"   CONFERIR {rot} | recriação: a pessoa cobre as letras em {atras_ok} de {vistos} quadros (olhar a folha)")
+                else:
+                    L.append(f"   FALTOU   {rot} | recriação: letra por cima da pessoa em {vistos - atras_ok} de {vistos} quadros")
+                    falhas += 1
+                RESULTADOS.append({"plano": t.get("plano"), "item": "texto", "tipo": "atras", "t": t["inicio"], "resultado": L[-1].split()[0]})
     L.append(f"\nVEREDITO: {'PASSOU' if not falhas else f'FALTOU ({falhas} item(ns))'}")
     (saida / "comparacao.txt").write_text("\n".join(L) + "\n", encoding="utf-8")
     (saida / "comparacao.json").write_text(json.dumps({"falhas": falhas, "itens": RESULTADOS}, ensure_ascii=False, indent=1),
@@ -1614,7 +2179,7 @@ def main():
         cortes = None
         if a.cortes is not None:
             cortes = [] if a.cortes.strip() in ("", "nenhum") else [float(x) for x in a.cortes.split(",") if x.strip()]
-        print(texto(mede(a.video, a.saida, cortes)))
+        print(texto(mede(a.video, a.saida, cortes, dividir_telas=True)))
     else:
         falhas, _, _ = compara(a.ref, a.recriacao, a.saida, a.receita, a.movimento)
         sys.exit(1 if falhas else 0)

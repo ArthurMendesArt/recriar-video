@@ -7,6 +7,7 @@
 # Passos: 1) rea-video decompõe (cortes, textos, música, efeitos sonoros, faixas separadas)
 #         2) efeitos.py mede os efeitos de vídeo plano a plano, nos mesmos cortes
 #         3) receita.py junta tudo em receita.json + receita.md + folha de planos
+#         4) fontes.py acha a fonte instalada mais parecida com cada texto; recorte.py marca texto atrás da pessoa
 # Sem pasta_saida, cria ./recriar-video/<nome-do-video> na pasta atual (com -2, -3... se já existir).
 set -uo pipefail
 AQUI="$(cd "$(dirname "$0")" && pwd)"
@@ -57,7 +58,7 @@ if [ "$ocr" != "zh" ]; then
     ocr="zh"
   fi
 fi
-echo "[1/3] Decompondo o vídeo (cortes, textos, som). Na primeira vez baixa os modelos de áudio..."
+echo "[1/4] Decompondo o vídeo (cortes, textos, som). Na primeira vez baixa os modelos de áudio..."
 if ! bash "$AQUI/rea.sh" decompose "$video" -o "$saida/rea" --lang en --no-asr --ocr-lang "$ocr" >"$saida/rea.log" 2>&1; then
   echo "analisar.sh: a decomposição falhou. Últimas linhas de $saida/rea.log:" >&2
   tail -n 20 "$saida/rea.log" >&2
@@ -65,17 +66,23 @@ if ! bash "$AQUI/rea.sh" decompose "$video" -o "$saida/rea" --lang en --no-asr -
 fi
 cortes="$("$PY" "$AQUI/receita.py" cortes "$saida/rea")" || exit 3
 
-echo "[2/3] Medindo os efeitos de vídeo quadro a quadro..."
+echo "[2/4] Medindo os efeitos de vídeo quadro a quadro..."
 if ! "$PY" "$AQUI/efeitos.py" mede "$video" "$saida/efeitos" --cortes "$cortes" >"$saida/efeitos.log" 2>&1; then
   echo "analisar.sh: a medição de efeitos falhou. Últimas linhas de $saida/efeitos.log:" >&2
   tail -n 20 "$saida/efeitos.log" >&2
   exit 4
 fi
 
-echo "[3/3] Escrevendo a receita..."
+echo "[3/4] Escrevendo a receita..."
 if ! "$PY" "$AQUI/receita.py" gerar --rea "$saida/rea" --efeitos "$saida/efeitos" --ref "$video" -o "$saida"; then
   echo "analisar.sh: não consegui escrever a receita." >&2
   exit 5
 fi
+echo "[4/4] Conferindo a letra dos textos (fonte parecida) e se algum passa atrás da pessoa..."
+"$PY" "$AQUI/fontes.py" "$video" "$saida/receita.json" >"$saida/fontes.log" 2>&1 || echo "  (não consegui comparar as fontes; detalhe em $saida/fontes.log)"
+if [ -f "$BASE/modelos/selfie_segmentation.tflite" ]; then
+  "$PY" "$AQUI/recorte.py" texto "$video" "$saida/receita.json" >"$saida/recorte.log" 2>&1 || echo "  (não consegui conferir o texto atrás da pessoa; detalhe em $saida/recorte.log)"
+fi
+"$PY" "$AQUI/receita.py" md "$saida/receita.json" >/dev/null 2>&1 || true
 echo "Análise feita em $(( $(date +%s) - inicio )) s."
 echo "PASTA=$saida"

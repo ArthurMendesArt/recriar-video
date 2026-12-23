@@ -21,7 +21,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from efeitos import fonte  # noqa: E402
+from efeitos import borrao_no_corte, fonte  # noqa: E402
 
 TRANSICAO = {"start": "início", "cut": "corte seco", "jump": "jump cut (mesmo enquadramento)", "flash": "flash",
              "fade": "fade (passa pelo preto ou branco)", "dissolve": "fusão (dissolve)", "wipe": "cortina (wipe)",
@@ -36,13 +36,15 @@ MOVIMENTO = {"zoom_in", "zoom_out", "pan", "rotacao", "tremida", "rampa_velocida
 AUTOMATICOS = {"pb", "pb_para_cor", "cor_para_pb", "rampa_saturacao", "flash", "fade_in", "fade_out", "tela_preta",
                "rgb_split", "glitch", "vinheta", "barras", "barras_animadas", "desfoque", "zoom_edicao", "punch_in",
                "tremida_edicao", "congelado", "grao", "espelhado", "velocidade", "tela_dividida", "escala", "negativo",
-               "tingido"}
+               "tingido", "cartao", "borrao_velocidade", "silhueta", "fundo_liso"}
 # transições que a montagem automática faz; as outras saem como corte seco e viram instrução
 TRANSICOES_AUTO = {"start", "cut", "jump", "flash", "fade", "dissolve", "wipe", "slide", "whip", "zoom", "spin", "blur",
                    "glitch", "shake"}
 DIRECAO = {"left": "para a esquerda", "right": "para a direita", "up": "para cima", "down": "para baixo",
            "center_out": "do centro para fora", "edges_in": "das bordas para o centro"}
-CAMPOS_EFEITO = ("tipo", "q", "t", "dur", "valor", "de", "para", "curva", "centro", "cor", "orientacao", "posicao", "txt")
+CAMPOS_EFEITO = ("tipo", "q", "t", "dur", "valor", "de", "para", "curva", "centro", "cor", "orientacao", "posicao", "forma",
+                 "modo", "caixa", "sombra", "luz", "video_todo", "largura_q", "sem_cor", "saturacao", "luz_miolo",
+                 "luz_canto", "amplitude", "caixas", "sat_quadro", "txt")
 
 
 def ffprobe_fps(video):
@@ -91,7 +93,9 @@ def transicao_de(s, i):
 
 def textos_da_decomposicao(b, planos):
     pk = b.get("packaging") or {}
-    cues = [c for c in pk.get("text_cues") or [] if c.get("kind") != "scene" and not c.get("part_of_picture")]
+    # texto que o leitor marcou como "do cenário" também entra (marcado): título com efeito (negativo, zoom) costuma
+    # cair ali. Quem decide se vai para o rascunho é marca_uso
+    cues = list(pk.get("text_cues") or [])
     cues.sort(key=lambda c: (c["t0"], (c.get("bbox_median") or c.get("bbox") or [0, 0])[1]))
     out = []
     for c in cues:
@@ -123,8 +127,9 @@ def textos_da_decomposicao(b, planos):
             "saida": (c.get("anim_out") or {}).get("kind") or "cut_out",
             "confianca": round(float(c.get("conf") or 0), 3),
             "estilo_medido": c.get("style_zh") or "",
+            "do_cenario": bool(c.get("kind") == "scene" or c.get("part_of_picture")),
         })
-    marca_uso(out)
+    marca_uso(out, [p["inicio"] for p in planos[1:]])
     return out
 
 
@@ -142,7 +147,13 @@ def _classe_luz(hexa):
     return "clara" if y > 185 else ("escura" if y < 70 else "outra")
 
 
-def marca_uso(textos):
+def _limpo(texto):
+    """palavra de verdade: quase só letras (número solto, placa e leitura picada ficam fora)."""
+    al = [ch for ch in texto if ch.isalnum()]
+    return len(al) >= 2 and sum(ch.isalpha() for ch in al) >= 0.7 * len(al)
+
+
+def marca_uso(textos, cortes=()):
     """palpite de quais textos são edição (vão para o rascunho) e quais são do cenário ou leitura picada.
     O estilo de legenda que mais aparece (lugar na tela e cor) define a "família" da edição; texto da mesma família
     entra mesmo que o leitor o tenha chamado de rótulo. Texto encostado na borda, curto demais ou mal lido fica fora.
@@ -164,25 +175,59 @@ def marca_uso(textos):
             if prox["_seq"] and 0 < prox["inicio"] - t["fim"] <= 0.25:
                 t["fim"] = prox["inicio"]
                 t["duracao"] = round(t["fim"] - t["inicio"], 3)
-    bons = [t for t in textos if t["confianca"] >= 0.9 and (t["duracao"] >= 0.25 or t["_seq"]) and not borda(t)]
+    # tela cheia de texto ao mesmo tempo (painel do aeroporto, cartaz, tela de celular) é cenário
+    for t in textos:
+        # no meio do tempo do texto, quantas outras palavras de verdade estão na tela
+        meio = (t["inicio"] + t["fim"]) / 2
+        t["_multidao"] = sum(1 for o in textos if o is not t and o["confianca"] >= 0.6 and _limpo(o["texto"])
+                             and o["inicio"] <= meio < o["fim"]) >= 3
+        # texto que atravessa um corte (fica na tela enquanto a imagem troca) é da edição, não do cenário
+        t["_atravessa"] = any(t["inicio"] + 0.2 <= c <= t["fim"] - 0.2 for c in cortes)
+    bons = [t for t in textos if t["confianca"] >= 0.9 and (t["duracao"] >= 0.25 or t["_seq"]) and not borda(t)
+            and not t["_multidao"] and (not t["do_cenario"] or t["_atravessa"])]
     base = [t for t in bons if t["tipo"] in ("legenda", "título")] or bons
     familia = None
     if base:
-        peso = {}
-        for t in base:
-            k = (round(t["centro"]["y"] / 0.05), _classe_luz(t["cor"]))
-            peso[k] = peso.get(k, 0) + t["duracao"]
-        ky = max(peso, key=peso.get)
-        membros = [t for t in base if (round(t["centro"]["y"] / 0.05), _classe_luz(t["cor"])) == ky]
+        # família = o lugar e a luz onde mais tempo de texto aparece (vizinhança de 5% da altura, sem caixas fixas:
+        # 0,47 e 0,50 são o mesmo lugar)
+        def viz(t):
+            return [o for o in base if abs(o["centro"]["y"] - t["centro"]["y"]) <= 0.05]
+        semente = max(base, key=lambda t: sum(o["duracao"] for o in viz(t)))
+        membros = viz(semente)
+    # família de verdade se repete: 1 texto curto sozinho (uma placa) não define o jeito da legenda
+    if base and (len(membros) >= 2 or sum(t["duracao"] for t in membros) >= 1.5):
         familia = {"cx": sum(t["centro"]["x"] for t in membros) / len(membros),
-                   "cy": sum(t["centro"]["y"] for t in membros) / len(membros), "luz": ky[1],
-                   "cor": max(membros, key=lambda t: t["duracao"] * t["confianca"])["cor"]}
+                   "cy": sum(t["centro"]["y"] for t in membros) / len(membros), "luz": _classe_luz(semente["cor"]),
+                   "cor": max(membros, key=lambda t: t["duracao"] * t["confianca"])["cor"],
+                   "altura": sorted(t["altura_linha"] for t in membros)[len(membros) // 2]}
     for t in textos:
-        ok = t["confianca"] >= 0.8 and (t["duracao"] >= 0.25 or t.pop("_seq", False)) and not borda(t)
+        seq = t.pop("_seq", False)
+        ok = t["confianca"] >= 0.8 and (t["duracao"] >= 0.25 or seq) and not borda(t) and not t["_multidao"]
+        # a cor medida não serve de régua: em letra fina ou vídeo granulado o leitor mede o fundo (texto branco sai
+        # "escuro"). Lugar e tamanho da letra decidem
         perto = familia is not None and abs(t["centro"]["y"] - familia["cy"]) <= 0.1 \
-            and abs(t["centro"]["x"] - familia["cx"]) <= 0.2 and _classe_luz(t["cor"]) == familia["luz"]
-        if perto:
-            t["usar"] = ok
+            and abs(t["centro"]["x"] - familia["cx"]) <= 0.2 \
+            and 0.5 * familia["altura"] <= t["altura_linha"] <= 2.2 * familia["altura"]
+        # palavra grande no meio da tela, lida com segurança, sem multidão de texto em volta: título ou legenda de
+        # uma palavra por vez (o leitor às vezes só a vê em 1 leitura)
+        # do mesmo jeito da família (mesma luz e tamanho de letra parecido): placa e letreiro da rua não passam
+        jeito = familia is None or 0.5 * familia["altura"] <= t["altura_linha"] <= 2.2 * familia["altura"]
+        # letreiro grande (placa, fachada) também fica no meio da tela: palavra muito alta só entra com a família
+        central = abs(t["centro"]["x"] - 0.5) <= 0.1 and 0.2 <= t["centro"]["y"] <= 0.8 and _limpo(t["texto"]) \
+            and not t["_multidao"] and not borda(t) and t["duracao"] >= 0.09 and jeito \
+            and t["confianca"] >= (0.95 if t["do_cenario"] else 0.9) \
+            and (not t["do_cenario"] or t["duracao"] >= 0.25) and (t["altura_linha"] <= 0.12 or perto)
+        # título com efeito que o leitor chamou de cenário, mas que fica na tela enquanto a imagem troca: é edição
+        titulo_corte = t["do_cenario"] and t["_atravessa"] and abs(t["centro"]["x"] - 0.5) <= 0.15 \
+            and t["confianca"] >= 0.95 and _limpo(t["texto"]) and not t["_multidao"] and not borda(t)
+        atravessa = t["_atravessa"] and t["confianca"] >= 0.9 and not t["_multidao"] and not borda(t) \
+            and not t["do_cenario"] and _limpo(t["texto"])
+        if titulo_corte:
+            t["usar"] = True
+        elif t["do_cenario"] and not central:
+            t["usar"] = False
+        elif perto or central or atravessa:
+            t["usar"] = ok or central
         elif t["tipo"] in ("legenda", "título"):
             t["usar"] = ok and t["confianca"] >= 0.9
             # legenda no mesmo lugar da família com cor de outra classe: a cor foi medida no fundo (letra fina,
@@ -193,7 +238,8 @@ def marca_uso(textos):
         else:
             t["usar"] = False
     for t in textos:
-        t.pop("_seq", None)
+        for k in ("_seq", "_multidao", "_atravessa"):
+            t.pop(k, None)
     for t in textos:
         if not t["usar"]:
             continue
@@ -203,6 +249,10 @@ def marca_uso(textos):
                 continue
             junto = min(t["fim"], o["fim"]) - max(t["inicio"], o["inicio"]) >= 0.5 * t["duracao"]
             b = _norm(o["texto"])
+            # o mesmo texto lido duas vezes no mesmo tempo (leituras do leitor): fica a mais longa
+            if junto and a == b and (t["duracao"] < o["duracao"] or (t["duracao"] == o["duracao"] and t["n"] > o["n"])):
+                t["usar"] = False
+                break
             if junto and len(a) < len(b) and a and a in b:
                 t["usar"] = False
                 break
@@ -272,6 +322,30 @@ def destaques_por_palavra(ref, textos):
         t["destaques"] = achou
 
 
+def dividir_planos(planos, extras, fps):
+    """cortes que o medidor de efeitos achou a mais (tela preta, azul ou branca de 1 quadro ou mais no meio de um plano):
+    cada um abre um plano novo, com corte seco."""
+    out = []
+    for p in planos:
+        cs = [c for c in extras if p["inicio"] + 0.5 / fps < c < p["fim"] - 0.5 / fps]
+        bordas = [p["inicio"]] + cs + [p["fim"]]
+        for k in range(len(bordas) - 1):
+            q = dict(p)
+            q["inicio"], q["fim"] = round(bordas[k], 3), round(bordas[k + 1], 3)
+            q["duracao"] = round(q["fim"] - q["inicio"], 3)
+            q["quadro_inicio"], q["quadro_fim"] = int(round(q["inicio"] * fps)), int(round(q["fim"] * fps))
+            q["quadros"] = q["quadro_fim"] - q["quadro_inicio"]
+            q["batidas"] = [t for t in p.get("batidas") or [] if q["inicio"] <= t < q["fim"]]
+            q["efeitos"], q["movimento"] = [], []
+            if k > 0:
+                q["transicao_entrada"] = "cut"
+                q["transicao"] = {"tipo": "cut", "inicio": q["inicio"], "fim": q["inicio"], "duracao": 0.0, "auto": True}
+            out.append(q)
+    for n, p in enumerate(out, 1):
+        p["n"] = n
+    return out
+
+
 def efeitos_por_plano(ef, n_planos):
     """efeitos.json medido com os mesmos cortes da receita: plano i do efeitos = plano i da receita."""
     lista = ef["planos"]
@@ -287,7 +361,7 @@ def quadros(ref, planos, pasta, largura=540):
         meio = (p["inicio"] + p["fim"]) / 2
         dest = pasta / f"plano-{p['n']:02d}.jpg"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{meio:.3f}", "-i", str(ref), "-frames:v", "1",
-                        "-vf", f"scale={largura}:-2", "-q:v", "3", str(dest)], check=False)
+                        "-vf", f"scale={largura}:-2:out_range=pc,format=yuvj420p", "-q:v", "3", str(dest)], check=False)
         p["quadro"] = f"quadros/{dest.name}"
         imgs.append(dest)
     return imgs
@@ -332,6 +406,8 @@ def cmd_gerar(a):
                        "transicao_entrada": s.get("transition_in") or ("start" if i == 1 else "cut"),
                        "transicao": transicao_de(s, i),
                        "batidas": s.get("beats") or [], "efeitos": [], "movimento": [], "descricao": ""})
+    if ef and ef.get("cortes_extras_s"):
+        planos = dividir_planos(planos, ef["cortes_extras_s"], fps)
     evs = efeitos_por_plano(ef, len(planos)) if ef else None
     avisos = []
     if ef is None:
@@ -341,6 +417,40 @@ def cmd_gerar(a):
     else:
         # flash de transição: quantos quadros o estouro de luz dura de verdade (o trecho da transição costuma ser maior)
         lum = [q["luma"] for q in ef.get("por_quadro") or []]
+        M = {"por_quadro": ef.get("por_quadro") or [], "fps": fps, "planos": ef["planos"], "quadros": len(lum)}
+        nit = [q["nitidez"] for q in M["por_quadro"]]
+        for p in planos:
+            # fade de verdade passa pela cor aos poucos; luz que pula de um quadro para o outro no corte é corte seco
+            if p["transicao"]["tipo"] == "fade" and lum:
+                q = int(round(p["inicio"] * fps))
+                if 0 < q < len(lum) and abs(lum[q] - lum[q - 1]) > 40 and \
+                        (q < 2 or abs(lum[q - 1] - lum[q - 2]) < 8) and (q + 1 >= len(lum) or abs(lum[q + 1] - lum[q]) < 8):
+                    p["transicao"].update({"tipo": "cut", "obs": "o leitor viu fade; a luz pula de uma vez no corte"})
+                    p["transicao_entrada"] = "cut"
+            # desfoque de transição de verdade: a nitidez cai no corte e a luz não estoura. Com estouro de luz é flash ou
+            # negativo (o efeito já entra pela medida de efeitos); sem queda de nitidez é corte
+            if p["transicao"]["tipo"] == "blur" and nit:
+                q = int(round(p["inicio"] * fps))
+                w = [k for k in range(max(0, q - 3), min(len(nit), q + 3))]
+                longe = [k for k in range(max(0, q - 15), min(len(nit), q + 16)) if abs(k - q) > 4]
+                tip = sorted(nit[k] for k in longe)[len(longe) // 2] if longe else 1.0
+                base = min(sorted(lum[k] for k in longe)[len(longe) // 2] if longe else 0, 255)
+                subida = max(lum[k] for k in w) - base if w else 0
+                if not w or min(nit[k] for k in w) > 0.5 * tip or subida > 30:
+                    p["transicao"].update({"tipo": "cut", "obs": "o leitor viu desfoque; a medida não confirma (sem queda de nitidez, ou é estouro de luz)"})
+                    p["transicao_entrada"] = "cut"
+        for p in planos:
+            # o leitor às vezes chama de "zoom" um chicote: borrão forte num eixo só em volta do corte é chicote
+            if p["transicao"]["tipo"] == "zoom" and M["por_quadro"] and "gx" in M["por_quadro"][0]:
+                larg, eixo = borrao_no_corte(M, p["inicio"])
+                # ou a imagem desliza forte para um lado antes do corte (lado medido no perfil das colunas)
+                lado = next((x.get("lado_entrada") for x in ef["planos"] if abs(x["inicio_s"] - p["inicio"]) <= 1.5 / fps), None)
+                if lado and larg >= 2:
+                    eixo = "horizontal"
+                if larg >= 2 and eixo in ("horizontal", "vertical"):
+                    p["transicao"].update({"tipo": "whip", "direcao": "right" if eixo == "horizontal" else "down",
+                                           "obs": "o leitor viu zoom; o borrão num eixo só diz chicote"})
+                    p["transicao_entrada"] = "whip"
         for p in planos:
             if p["transicao"]["tipo"] == "flash" and lum:
                 q = int(round(p["inicio"] * fps))
@@ -357,6 +467,15 @@ def cmd_gerar(a):
             if p["transicao"]["tipo"] == "whip":
                 # largura do borrão: o trecho que o detector mediu (no mínimo 2 quadros); confira olhando a tira
                 p["transicao"]["largura_q"] = max(2, int(round(p["transicao"]["duracao"] * fps)))
+                # de que lado do corte o borrão fica (antes, depois ou dividido), medido nos quadros
+                if M["por_quadro"] and "gx" in M["por_quadro"][0]:
+                    larg_b, _, n_a, n_d = borrao_no_corte(M, p["inicio"], lados=True)
+                    if 2 <= larg_b <= 8:
+                        p["transicao"]["quadros_antes"] = int(round(p["transicao"]["largura_q"] * n_a / larg_b))
+                # lado medido nos quadros (o perfil da imagem desliza para esse lado); manda sobre o palpite do leitor
+                lado = next((x.get("lado_entrada") for x in ef["planos"] if abs(x["inicio_s"] - p["inicio"]) <= 1.5 / fps), None)
+                if lado and p["transicao"].get("direcao") in (None, "left", "right"):
+                    p["transicao"]["direcao"], p["transicao"]["lado_medido"] = lado, True
         for p, E in zip(planos, evs):
             for e in E:
                 item = {k: v for k, v in e.items() if k in CAMPOS_EFEITO}
@@ -379,6 +498,42 @@ def cmd_gerar(a):
         duvidas.sort(key=lambda d: d["t"])
 
     textos = textos_da_decomposicao(b, planos)
+    # cartão de abertura: o texto escrito no cartão (fora da caixa da imagem) é da edição
+    for p in planos:
+        ca = next((e for e in p["efeitos"] if e["tipo"] == "cartao"), None)
+        if not ca:
+            continue
+        cx = ca["caixa"]
+        for t in textos:
+            # dentro da caixa da imagem (com folga de 15%: a imagem do cartão pode andar um pouco) é texto da imagem
+            mx_, my_ = 0.15 * cx["largura"], 0.15 * cx["altura"]
+            dentro = cx["x"] + mx_ <= t["centro"]["x"] <= cx["x"] + cx["largura"] - mx_ \
+                and cx["y"] + my_ <= t["centro"]["y"] <= cx["y"] + cx["altura"] - my_
+            if p["inicio"] - 0.05 <= t["inicio"] < p["fim"] and not dentro and t["confianca"] >= 0.9 and _limpo(t["texto"]):
+                t["usar"], t["no_cartao"] = True, True
+                t["alinhamento"], t["tamanho"] = "esquerda", "altura"   # palavras do cartão: coluna, mesmo tamanho
+    # pilha de palavras do cartão lida como 1 texto de várias linhas: 1 texto por linha (cada palavra entra na sua
+    # altura); e o bloco inteiro com a mesma altura de letra
+    novos = []
+    prox_n = max([t["n"] for t in textos] or [0]) + 1
+    for t in textos:
+        if t.get("no_cartao") and len(t.get("linhas") or []) >= 2:
+            n_l = len(t["linhas"])
+            for k, ln in enumerate(t["linhas"]):
+                q = dict(t)
+                c = dict(t["caixa"])
+                c["altura"] = round(t["caixa"]["altura"] / n_l, 4)
+                c["y"] = round(t["caixa"]["y"] + k * c["altura"], 4)
+                q.update({"n": prox_n, "texto": ln, "linhas": [ln], "caixa": c, "altura_linha": c["altura"],
+                          "centro": {"x": t["centro"]["x"], "y": round(c["y"] + c["altura"] / 2, 4)}})
+                prox_n += 1
+                novos.append(q)
+            t["usar"], t["dividido_em_linhas"] = False, True
+    textos += novos
+    alt_c = sorted(t["altura_linha"] for t in textos if t.get("no_cartao") and t.get("usar"))
+    for t in textos:
+        if t.get("no_cartao") and t.get("usar") and alt_c:
+            t["altura_linha"] = alt_c[len(alt_c) // 2]
     destaques_por_palavra(a.ref, textos)
     for p in planos:
         p["textos"] = [t["n"] for t in textos if t["plano"] == p["n"]]
@@ -543,7 +698,8 @@ def markdown(r):
                      f"| {float(tr.get('duracao') or 0):.2f} s | {'sim' if tr['tipo'] in TRANSICOES_AUTO else 'não: fazer no editor'} |")
     if r["textos"]:
         L += ["", "## Textos na tela", "", "Coluna \"rascunho\": sim = entra na montagem automática (palpite; texto de placa ou tela do cenário fica como não).", "",
-              "| Nº | de | até | texto | tipo | posição | tamanho | cor | entra / sai | rascunho |", "|---|---|---|---|---|---|---|---|---|---|"]
+              "| Nº | de | até | texto | tipo | posição | tamanho | cor | fonte parecida | entra / sai | rascunho |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
         for t in r["textos"]:
             cor = t["cor_nome"] or t["cor"]
             if t["contorno"]:
@@ -557,8 +713,11 @@ def markdown(r):
             if t.get("sombra"):
                 cor += ", com sombra"
             incerto = " (leitura incerta)" if t["confianca"] < 0.85 else ""
+            if t.get("atras"):
+                incerto += " (passa ATRÁS da pessoa)"
+            fonte_ = (f"{t['fonte_nome']} (livre: {t.get('fonte_livre')})" if t.get("fonte_nome") else "-")
             L.append(f"| {t['n']} | {t['inicio']:.2f} | {t['fim']:.2f} | {t['texto'].replace(chr(10), ' / ')}{incerto} | {t['tipo']} | {t['posicao']} "
-                     f"| {t['altura_linha'] * 100:.1f}% da altura | {cor} | {ENTRADA.get(t['entrada'], t['entrada'])} / {SAIDA.get(t['saida'], t['saida'])} "
+                     f"| {t['altura_linha'] * 100:.1f}% da altura | {cor} | {fonte_} | {ENTRADA.get(t['entrada'], t['entrada'])} / {SAIDA.get(t['saida'], t['saida'])} "
                      f"| {'sim' if t.get('usar') else 'não'} |")
     L += ["", "## Som", ""]
     if mu["presente"]:
