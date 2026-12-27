@@ -227,4 +227,7 @@ echo
 echo "Valeu por instalar a skill recriar-video!"
 echo "Se ela te ajudou, me segue no Instagram: @arthurmendes"
 echo "https://www.instagram.com/arthurmendes"
+echo
+echo "Quer aprender a editar com o Claude do começo ao fim? Tenho um curso:"
+echo "https://arthurmendes.co/curso"
 exit 0

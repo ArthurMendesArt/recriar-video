@@ -141,3 +141,5 @@ MIT. As ferramentas que a skill instala têm as licenças delas: veja [TERCEIROS
 ---
 
 Gostou? Me segue no Instagram: [@arthurmendes](https://www.instagram.com/arthurmendes)
+
+Quer aprender a editar os seus vídeos com o Claude do começo ao fim? Tenho um curso: [arthurmendes.co/curso](https://arthurmendes.co/curso)
